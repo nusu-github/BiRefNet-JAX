@@ -81,6 +81,7 @@ class BasicDecBlk(nnx.Module):
                 num_features=mid_ch,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -111,6 +112,7 @@ class BasicDecBlk(nnx.Module):
                 num_features=out_channels,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -174,6 +176,7 @@ class ResBlk(nnx.Module):
                 num_features=mid_ch,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -204,6 +207,7 @@ class ResBlk(nnx.Module):
                 num_features=out_ch,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )

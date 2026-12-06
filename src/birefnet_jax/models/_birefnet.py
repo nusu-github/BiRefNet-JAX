@@ -355,6 +355,7 @@ class _GdtConvBlock(nnx.Module):
                 num_features=out_channels,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )

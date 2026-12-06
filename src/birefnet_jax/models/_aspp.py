@@ -39,6 +39,7 @@ class _GlobalAvgPoolBlock(nnx.Module):
                 num_features=out_channels,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -85,6 +86,7 @@ class _ASPPModule(nnx.Module):
                 num_features=planes,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -190,6 +192,7 @@ class ASPP(nnx.Module):
                 num_features=out_ch,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -242,6 +245,7 @@ class _ASPPModuleDeformable(nnx.Module):
                 num_features=planes,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
@@ -327,6 +331,7 @@ class ASPPDeformable(nnx.Module):
                 num_features=out_ch,
                 momentum=0.9,
                 epsilon=1e-5,
+                use_fast_variance=False,
                 dtype=dtype,
                 rngs=rngs,
             )
