@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import pytest
 from flax import nnx
 
 from birefnet_jax.types import Precision
@@ -29,9 +30,10 @@ class _TinySegmentationHead(nnx.Module):
         return self.layers[1](h)
 
 
-def test_jax_gpu_execution_and_precision_types() -> None:
+def test_jax_execution_and_precision_types() -> None:
     devices = jax.devices()
-    assert devices[0].platform == "gpu"
+    platform = devices[0].platform
+    assert platform in {"cpu", "gpu", "tpu"}
 
     @jax.jit
     def conv_nhwc(x: jax.Array, w: jax.Array) -> jax.Array:
@@ -57,8 +59,14 @@ def test_jax_gpu_execution_and_precision_types() -> None:
         y = conv_nhwc(x, w)
         assert y.shape == (2, 16, 16, 4)
         assert y.dtype == dtype
-        assert y.device.platform == "gpu"
+        assert y.device.platform == platform
         assert bool(jnp.all(jnp.isfinite(y)))
+
+
+@pytest.mark.gpu
+def test_jax_gpu_device_available() -> None:
+    devices = jax.devices()
+    assert devices[0].platform == "gpu"
 
 
 def test_flax_nnx_and_optax_donated_training_reduces_loss() -> None:
