@@ -110,6 +110,7 @@ include = ["src", "examples"]
 
 [tool.pyrefly]
 project-includes = ["src", "tests", "examples"]
+project-excludes = ["tests/parity"]
 search-path = ["src", "."]
 python-version = "3.13"
 python-platform = "linux"
