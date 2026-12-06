@@ -28,6 +28,9 @@ dependencies = [
     "flatbuffers>=24.3.25",
 ]
 
+[project.scripts]
+birefnet-jax = "birefnet_jax.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
@@ -96,10 +99,10 @@ markers = [
 [tool.pyright]
 pythonVersion = "3.13"
 typeCheckingMode = "standard"
-include = ["src"]
+include = ["src", "examples"]
 
 [tool.pyrefly]
-project-includes = ["src", "tests"]
+project-includes = ["src", "tests", "examples"]
 search-path = ["src", "."]
 python-version = "3.13"
 python-platform = "linux"
