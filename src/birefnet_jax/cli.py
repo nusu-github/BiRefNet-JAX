@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-import jax.numpy as jnp
+import jax
 from flax import nnx
 from PIL import Image
 
@@ -16,6 +16,7 @@ from birefnet_jax.inference import (
     PredictorConfig,
     apply_alpha_cutout,
     load_image_rgb,
+    preprocess_image,
 )
 from birefnet_jax.models import BiRefNet
 from birefnet_jax.quantize import (
@@ -23,6 +24,8 @@ from birefnet_jax.quantize import (
     QuantRecipe,
     QuantScheme,
     benchmark_model,
+    evaluate_quantization_quality,
+    export_orbax_serving_bundle,
     export_pjrt_bundle,
     export_stablehlo,
     quantize_model,
@@ -42,6 +45,15 @@ _MODEL_CHOICES: tuple[str, ...] = tuple(sorted(PRETRAINED_MODELS))
 _PRECISION_CHOICES: tuple[str, ...] = tuple(p.value for p in Precision)
 _RECIPE_CHOICES: tuple[str, ...] = tuple(s.value for s in QuantScheme)
 _EXECUTION_CHOICES: tuple[str, ...] = tuple(e.value for e in QuantExecution)
+_DEFAULT_PLATFORMS = "cpu,cuda,tpu"
+
+
+def _parse_positive_int(raw: str) -> int:
+    value = int(raw)
+    if value <= 0:
+        msg = f"Expected a positive integer, got {value}."
+        raise argparse.ArgumentTypeError(msg)
+    return value
 
 
 def _parse_size(raw: str) -> tuple[int, int]:
@@ -165,24 +177,74 @@ def _cmd_segment(args: argparse.Namespace) -> int:
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    from birefnet_jax.training import load_train_config, train_birefnet
+    from birefnet_jax.training import (
+        create_data_parallel_sharding,
+        load_train_config,
+        train_birefnet,
+    )
 
     train_cfg = load_train_config(args.config)
-    result = train_birefnet(train_cfg)
+    if args.pretrained is not None:
+        train_cfg = replace(train_cfg, pretrained_weights=args.pretrained)
+    if args.steps is not None:
+        train_cfg = replace(train_cfg, num_steps=args.steps)
+    if args.grad_accum_steps is not None:
+        train_cfg = replace(
+            train_cfg,
+            optimizer=replace(train_cfg.optimizer, grad_accum_steps=args.grad_accum_steps),
+        )
+
+    sharding = create_data_parallel_sharding(explicit=not args.no_explicit_sharding)
+    result = train_birefnet(train_cfg, sharding=sharding, trace_dir=args.trace_dir)
     print(f"Training completed: {result}")
     return 0
 
 
 def _cmd_quantize(args: argparse.Namespace) -> int:
     precision = Precision(args.precision)
+    dtype = precision.to_dtype()
     model = _load_model(args.model, weights=args.weights, precision=precision)
-    recipe = QuantRecipe(
-        scheme=QuantScheme(args.recipe),
-        execution=QuantExecution(args.execution),
+    scheme = QuantScheme(args.recipe)
+    execution = QuantExecution(args.execution)
+    recipe = (
+        QuantRecipe.birefnet_safe(scheme=scheme, execution=execution)
+        if args.exclude_io
+        else QuantRecipe(
+            scheme=scheme,
+            execution=execution,
+            act_calibration_method=None if scheme is QuantScheme.W8_INT8 else "absmax",
+        )
     )
-    sample = jnp.zeros((1, args.height, args.width, 3), dtype=precision.to_dtype())
-    q_model = quantize_model(model, recipe, sample)
-    print(f"Quantized {args.model} with recipe={recipe.scheme.value} ({recipe.execution.value}).")
+
+    if args.calibration_dir is not None:
+        cal_paths = _collect_input_images(Path(args.calibration_dir))[: args.calibration_samples]
+        cal_inputs: list[jax.Array] = [
+            preprocess_image(load_image_rgb(p), (args.height, args.width), dtype=dtype)
+            for p in cal_paths
+        ]
+        sample = cal_inputs[0]
+    else:
+        sample = jax.random.normal(
+            jax.random.key(0),
+            (1, args.height, args.width, 3),
+            dtype=dtype,
+        )
+        cal_inputs = [sample]
+
+    q_model = quantize_model(model, recipe, sample, calibration_inputs=cal_inputs)
+    io_note = ", exclude_io=True" if args.exclude_io else ""
+    print(
+        f"Quantized {args.model} with recipe={recipe.scheme.value} ({recipe.execution.value}"
+        f"{io_note}, calibration_samples={len(cal_inputs)})."
+    )
+
+    if args.eval_quality or args.calibration_dir is not None:
+        report = evaluate_quantization_quality(model, q_model, cal_inputs)
+        print(
+            f"Quality ({report.num_samples} sample(s)): "
+            f"MAE={report.mae:.6f}, max_abs_diff={report.max_abs_diff:.6f}, "
+            f"mask_IoU={report.mask_iou:.6f}"
+        )
 
     if args.benchmark:
         base_res = benchmark_model(model, sample, warmup=args.warmup, runs=args.runs)
@@ -210,6 +272,22 @@ def _cmd_export(args: argparse.Namespace) -> int:
         )
         dest = save_exported(exported, args.output)
         print(f"Exported StableHLO artifact ({dest.stat().st_size} bytes) -> {dest}")
+    elif args.format == "orbax":
+        platforms = tuple(p.strip() for p in args.platforms.split(",") if p.strip())
+        meta = export_orbax_serving_bundle(
+            model,
+            args.output,
+            height=args.height,
+            width=args.width,
+            dtype=dtype,
+            platforms=platforms,
+            model_name=args.model,
+        )
+        print(
+            f"Exported Orbax serving bundle (stablehlo={meta.stablehlo_bytes} bytes, "
+            f"weights={meta.num_weight_tensors} tensors, platforms={','.join(meta.platforms)}) "
+            f"-> {args.output}"
+        )
     else:
         meta = export_pjrt_bundle(
             model,
@@ -279,10 +357,42 @@ def build_parser() -> argparse.ArgumentParser:
     # train
     trn = subparsers.add_parser("train", help="Launch BiRefNet training from a YAML config.")
     trn.add_argument("--config", required=True, type=str, help="Path to YAML training config.")
+    trn.add_argument(
+        "--pretrained",
+        default=None,
+        type=str,
+        help="Optional local .safetensors or .pth weights path overriding config.",
+    )
+    trn.add_argument(
+        "--steps",
+        default=None,
+        type=_parse_positive_int,
+        help="Optional optimization step count overriding config.num_steps.",
+    )
+    trn.add_argument(
+        "--grad-accum-steps",
+        default=None,
+        type=_parse_positive_int,
+        help="Optional gradient accumulation micro-steps overriding optimizer config.",
+    )
+    trn.add_argument(
+        "--trace-dir",
+        default=None,
+        type=str,
+        help="Optional XProf trace output directory.",
+    )
+    trn.add_argument(
+        "--no-explicit-sharding",
+        action="store_true",
+        help="Use Auto mesh axis sharding instead of JAX Explicit Sharding.",
+    )
     trn.set_defaults(handler=_cmd_train)
 
     # quantize
-    qtz = subparsers.add_parser("quantize", help="Apply Qwix quantization and optional benchmark.")
+    qtz = subparsers.add_parser(
+        "quantize",
+        help="Apply Qwix quantization, calibration, quality evaluation, and optional benchmark.",
+    )
     qtz.add_argument(
         "--model",
         default="BiRefNet_lite",
@@ -302,21 +412,46 @@ def build_parser() -> argparse.ArgumentParser:
         choices=_EXECUTION_CHOICES,
         help="Quantized execution mode.",
     )
-    qtz.add_argument("--height", default=1024, type=int, help="Calibration/benchmark height.")
-    qtz.add_argument("--width", default=1024, type=int, help="Calibration/benchmark width.")
+    qtz.add_argument("--height", default=1024, type=_parse_positive_int, help="Calibration height.")
+    qtz.add_argument("--width", default=1024, type=_parse_positive_int, help="Calibration width.")
     qtz.add_argument(
         "--precision",
         default=Precision.FLOAT32.value,
         choices=_PRECISION_CHOICES,
         help="Base compute precision.",
     )
+    qtz.add_argument(
+        "--calibration-dir",
+        default=None,
+        type=str,
+        help="Directory (or single file) of representative images for PTQ activation calibration.",
+    )
+    qtz.add_argument(
+        "--calibration-samples",
+        default=16,
+        type=_parse_positive_int,
+        help="Maximum number of images to load from --calibration-dir.",
+    )
+    qtz.add_argument(
+        "--exclude-io",
+        action="store_true",
+        help="Keep sensitive input patch embedding and final prediction head in full precision.",
+    )
+    qtz.add_argument(
+        "--eval-quality",
+        action="store_true",
+        help="Evaluate quantized vs full-precision MAE, max diff, and mask IoU.",
+    )
     qtz.add_argument("--benchmark", action="store_true", help="Benchmark baseline vs quantized.")
-    qtz.add_argument("--warmup", default=3, type=int, help="Benchmark warmup runs.")
-    qtz.add_argument("--runs", default=10, type=int, help="Benchmark timed runs.")
+    qtz.add_argument("--warmup", default=3, type=_parse_positive_int, help="Benchmark warmup runs.")
+    qtz.add_argument("--runs", default=10, type=_parse_positive_int, help="Benchmark timed runs.")
     qtz.set_defaults(handler=_cmd_quantize)
 
     # export
-    exp = subparsers.add_parser("export", help="Export BiRefNet to StableHLO or a raw PJRT bundle.")
+    exp = subparsers.add_parser(
+        "export",
+        help="Export BiRefNet to StableHLO, an Orbax serving bundle, or a raw PJRT bundle.",
+    )
     exp.add_argument(
         "--model",
         default="BiRefNet_lite",
@@ -327,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument(
         "--format",
         default="stablehlo",
-        choices=("stablehlo", "pjrt"),
+        choices=("stablehlo", "pjrt", "orbax"),
         help="Export artifact format.",
     )
     exp.add_argument(
@@ -335,10 +470,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         required=True,
         type=str,
-        help="Output file (for stablehlo) or directory (for pjrt).",
+        help="Output file (for stablehlo) or directory (for pjrt or orbax).",
     )
-    exp.add_argument("--height", default=1024, type=int, help="Static export input height.")
-    exp.add_argument("--width", default=1024, type=int, help="Static export input width.")
+    exp.add_argument(
+        "--height", default=1024, type=_parse_positive_int, help="Export input height."
+    )
+    exp.add_argument("--width", default=1024, type=_parse_positive_int, help="Export input width.")
     exp.add_argument(
         "--precision",
         default=Precision.FLOAT32.value,
@@ -347,9 +484,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     exp.add_argument(
         "--platforms",
-        default="cpu,cuda",
+        default=_DEFAULT_PLATFORMS,
         type=str,
-        help="Comma-separated target platforms for StableHLO export.",
+        help="Comma-separated target platforms for StableHLO / Orbax export.",
     )
     exp.set_defaults(handler=_cmd_export)
 

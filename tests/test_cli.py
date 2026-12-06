@@ -3,7 +3,9 @@
 import json
 import sys
 import types
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -20,8 +22,21 @@ from birefnet_jax.models import (
     MultiScaleInputMode,
     SqueezeBlockType,
 )
-from birefnet_jax.quantize import load_exported
+from birefnet_jax.quantize import load_exported, load_orbax_serving_bundle
 from birefnet_jax.types import Precision
+
+
+@dataclass(frozen=True, slots=True)
+class _FakeOptimizerConfig:
+    grad_accum_steps: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _FakeTrainConfig:
+    path: str
+    pretrained_weights: str | None = None
+    num_steps: int = 100
+    optimizer: _FakeOptimizerConfig = _FakeOptimizerConfig()
 
 
 def _make_tiny_birefnet(precision: Precision = Precision.FLOAT32) -> BiRefNet:
@@ -57,10 +72,62 @@ def test_parser_subcommands_and_size_validation() -> None:
     with pytest.raises(SystemExit):
         parser.parse_args(["segment", "in.png", "-o", "out.png", "--size", "0x512"])
 
+    # export defaults include TPU and accept --format orbax
+    exp_args = parser.parse_args(["export", "--format", "orbax", "-o", "bundle_dir"])
+    assert exp_args.format == "orbax"
+    assert exp_args.platforms == "cpu,cuda,tpu"
+
+    # quantize calibration and exclusion flags
+    qtz_args = parser.parse_args(
+        [
+            "quantize",
+            "--exclude-io",
+            "--calibration-dir",
+            "cal_imgs",
+            "--calibration-samples",
+            "8",
+            "--eval-quality",
+        ]
+    )
+    assert qtz_args.exclude_io is True
+    assert qtz_args.calibration_dir == "cal_imgs"
+    assert qtz_args.calibration_samples == 8
+    assert qtz_args.eval_quality is True
+
+    # train override flags
+    trn_args = parser.parse_args(
+        [
+            "train",
+            "--config",
+            "configs/train.yaml",
+            "--pretrained",
+            "weights/model.safetensors",
+            "--steps",
+            "250",
+            "--grad-accum-steps",
+            "4",
+            "--trace-dir",
+            "/tmp/xprof",
+            "--no-explicit-sharding",
+        ]
+    )
+    assert trn_args.config == "configs/train.yaml"
+    assert trn_args.pretrained == "weights/model.safetensors"
+    assert trn_args.steps == 250
+    assert trn_args.grad_accum_steps == 4
+    assert trn_args.trace_dir == "/tmp/xprof"
+    assert trn_args.no_explicit_sharding is True
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "--config", "configs/train.yaml", "--steps", "0"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "--config", "configs/train.yaml", "--grad-accum-steps", "0"])
+
 
 def test_cli_segment_quantize_export_and_train(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     tiny_model = _make_tiny_birefnet()
 
@@ -131,7 +198,8 @@ def test_cli_segment_quantize_export_and_train(
         assert m_im.mode == "L"
         assert m_im.size == (28, 20)
 
-    # 3. quantize subcommand with benchmark
+    # 3. quantize subcommand with --exclude-io, real --calibration-dir, quality eval & benchmark
+    capsys.readouterr()
     rc = cli.main(
         [
             "quantize",
@@ -141,6 +209,12 @@ def test_cli_segment_quantize_export_and_train(
             "32",
             "--width",
             "32",
+            "--exclude-io",
+            "--calibration-dir",
+            str(in_dir),
+            "--calibration-samples",
+            "2",
+            "--eval-quality",
             "--benchmark",
             "--warmup",
             "1",
@@ -149,8 +223,13 @@ def test_cli_segment_quantize_export_and_train(
         ]
     )
     assert rc == 0
+    q_stdout = capsys.readouterr().out
+    assert "exclude_io=True" in q_stdout
+    assert "calibration_samples=2" in q_stdout
+    assert "MAE=" in q_stdout
+    assert "mask_IoU=" in q_stdout
 
-    # 4. export stablehlo & pjrt subcommands
+    # 4. export stablehlo, orbax, and pjrt subcommands
     stablehlo_out = tmp_path / "exported.stablehlo"
     rc = cli.main(
         [
@@ -166,7 +245,28 @@ def test_cli_segment_quantize_export_and_train(
         ]
     )
     assert rc == 0
-    assert load_exported(stablehlo_out) is not None
+    loaded_shlo = load_exported(stablehlo_out)
+    assert "tpu" in loaded_shlo.platforms
+
+    orbax_dir = tmp_path / "exported_orbax"
+    rc = cli.main(
+        [
+            "export",
+            "--format",
+            "orbax",
+            "-o",
+            str(orbax_dir),
+            "--height",
+            "32",
+            "--width",
+            "32",
+        ]
+    )
+    assert rc == 0
+    orbax_exp, orbax_weights, orbax_meta = load_orbax_serving_bundle(orbax_dir)
+    assert orbax_exp is not None
+    assert isinstance(orbax_weights, nnx.State)
+    assert orbax_meta.platforms == ("cpu", "cuda", "tpu")
 
     pjrt_dir = tmp_path / "exported_pjrt"
     rc = cli.main(
@@ -187,22 +287,54 @@ def test_cli_segment_quantize_export_and_train(
     assert meta["const_args"] == 0
     assert (pjrt_dir / "executable.pjrt").is_file()
 
-    # 5. train subcommand lazy-imports birefnet_jax.training cleanly
-    called: list[str] = []
+    # 5. train subcommand lazy-imports birefnet_jax.training and wires all CLI overrides
+    recorded: dict[str, Any] = {}
     fake_training = types.ModuleType("birefnet_jax.training")
 
-    def _fake_load_train_config(path: str) -> dict[str, str]:
-        called.append(f"load:{path}")
-        return {"path": path}
+    def _fake_load_train_config(path: str) -> _FakeTrainConfig:
+        recorded["loaded_path"] = path
+        return _FakeTrainConfig(path=path)
 
-    def _fake_train_birefnet(cfg: dict[str, str]) -> dict[str, str]:
-        called.append(f"train:{cfg['path']}")
+    def _fake_create_sharding(*, explicit: bool = True) -> dict[str, bool]:
+        recorded["explicit_sharding"] = explicit
+        return {"explicit": explicit}
+
+    def _fake_train_birefnet(
+        cfg: _FakeTrainConfig,
+        *,
+        sharding: Any = None,
+        trace_dir: str | None = None,
+    ) -> dict[str, Any]:
+        recorded["cfg"] = cfg
+        recorded["sharding"] = sharding
+        recorded["trace_dir"] = trace_dir
         return {"status": "ok"}
 
     fake_training.load_train_config = _fake_load_train_config  # type: ignore[attr-defined]
+    fake_training.create_data_parallel_sharding = _fake_create_sharding  # type: ignore[attr-defined]
     fake_training.train_birefnet = _fake_train_birefnet  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "birefnet_jax.training", fake_training)
 
-    rc = cli.main(["train", "--config", "configs/train.yaml"])
+    rc = cli.main(
+        [
+            "train",
+            "--config",
+            "configs/train.yaml",
+            "--pretrained",
+            "ckpt.safetensors",
+            "--steps",
+            "42",
+            "--grad-accum-steps",
+            "4",
+            "--trace-dir",
+            str(tmp_path / "trace"),
+            "--no-explicit-sharding",
+        ]
+    )
     assert rc == 0
-    assert called == ["load:configs/train.yaml", "train:configs/train.yaml"]
+    assert recorded["loaded_path"] == "configs/train.yaml"
+    assert recorded["explicit_sharding"] is False
+    assert recorded["trace_dir"] == str(tmp_path / "trace")
+    assert recorded["cfg"].pretrained_weights == "ckpt.safetensors"
+    assert recorded["cfg"].num_steps == 42
+    assert recorded["cfg"].optimizer.grad_accum_steps == 4
