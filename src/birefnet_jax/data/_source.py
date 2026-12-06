@@ -1,11 +1,16 @@
 """Deterministic directory-backed Grain RandomAccessDataSource for segmentation pairs."""
 
-from collections.abc import Sequence
-from pathlib import Path
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import grain
 import numpy as np
+from etils import epath
 from PIL import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 DEFAULT_IMAGE_EXTENSIONS: tuple[str, ...] = (
     ".png",
@@ -18,11 +23,19 @@ DEFAULT_IMAGE_EXTENSIONS: tuple[str, ...] = (
 )
 
 
+def _normalize_path(raw: epath.PathLike) -> epath.Path:
+    """Convert ``raw`` to an ``etils.epath.Path``, resolving local filesystem paths only."""
+    path = epath.Path(raw)
+    if "://" in str(path):
+        return path
+    return path.resolve()
+
+
 def _index_directory_by_stem(
-    directory: Path,
+    directory: epath.Path,
     allowed_exts: frozenset[str],
     label: str,
-) -> dict[str, Path]:
+) -> dict[str, epath.Path]:
     """Scan ``directory`` for files matching ``allowed_exts`` keyed by filename stem."""
     if not directory.exists():
         msg = f"{label} directory does not exist: {directory}"
@@ -31,7 +44,7 @@ def _index_directory_by_stem(
         msg = f"{label} path is not a directory: {directory}"
         raise NotADirectoryError(msg)
 
-    stem_to_path: dict[str, Path] = {}
+    stem_to_path: dict[str, epath.Path] = {}
     for entry in sorted(directory.iterdir(), key=lambda p: p.name):
         if not entry.is_file():
             continue
@@ -49,12 +62,12 @@ def _index_directory_by_stem(
 
 
 def _pair_directory(
-    image_dir: Path,
-    mask_dir: Path,
+    image_dir: epath.Path,
+    mask_dir: epath.Path,
     allowed_exts: frozenset[str],
     *,
     strict: bool,
-) -> list[tuple[str, Path, Path]]:
+) -> list[tuple[str, epath.Path, epath.Path]]:
     images = _index_directory_by_stem(image_dir, allowed_exts, "Image")
     masks = _index_directory_by_stem(mask_dir, allowed_exts, "Mask")
 
@@ -77,25 +90,28 @@ def _pair_directory(
 class SegmentationDirectorySource(grain.sources.RandomAccessDataSource[dict[str, np.ndarray]]):
     """Random-access Grain data source pairing image and mask files by filename stem.
 
+    Uses ``etils.epath.Path`` so both local filesystems and cloud object stores
+    (e.g., ``gs://bucket/...``) work seamlessly.
+
     Files are paired deterministically in lexicographical order of filename stem across
     ``image_dir`` and ``mask_dir``. Each record is loaded on demand as:
 
     - ``"image"``: ``uint8`` RGB array of shape ``(H, W, 3)``
     - ``"mask"``: ``uint8`` grayscale array of shape ``(H, W)``
 
-    Thread-safe, picklable, and compatible with Grain checkpointing.
+    Thread-safe, picklable, and compatible with Grain multiprocessing and checkpointing.
     """
 
     def __init__(
         self,
-        image_dir: str | Path,
-        mask_dir: str | Path,
+        image_dir: epath.PathLike,
+        mask_dir: epath.PathLike,
         *,
         extensions: Sequence[str] = DEFAULT_IMAGE_EXTENSIONS,
         strict: bool = True,
     ) -> None:
-        self._directories: tuple[tuple[Path, Path], ...] = (
-            (Path(image_dir).resolve(), Path(mask_dir).resolve()),
+        self._directories: tuple[tuple[epath.Path, epath.Path], ...] = (
+            (_normalize_path(image_dir), _normalize_path(mask_dir)),
         )
         allowed_exts = frozenset(ext.lower() for ext in extensions)
         records = _pair_directory(
@@ -107,26 +123,26 @@ class SegmentationDirectorySource(grain.sources.RandomAccessDataSource[dict[str,
         if not records:
             msg = f"No paired image/mask files found in {image_dir} and {mask_dir}."
             raise ValueError(msg)
-        self._records: tuple[tuple[str, Path, Path], ...] = tuple(records)
+        self._records: tuple[tuple[str, epath.Path, epath.Path], ...] = tuple(records)
 
     @classmethod
     def from_directories(
         cls,
-        directory_pairs: Sequence[tuple[str | Path, str | Path]],
+        directory_pairs: Sequence[tuple[epath.PathLike, epath.PathLike]],
         *,
         extensions: Sequence[str] = DEFAULT_IMAGE_EXTENSIONS,
         strict: bool = True,
-    ) -> "SegmentationDirectorySource":
+    ) -> SegmentationDirectorySource:
         """Construct a combined source from multiple ``(image_dir, mask_dir)`` directory pairs."""
         if not directory_pairs:
             msg = "directory_pairs must contain at least one (image_dir, mask_dir) pair."
             raise ValueError(msg)
         allowed_exts = frozenset(ext.lower() for ext in extensions)
-        resolved_dirs: list[tuple[Path, Path]] = []
-        all_records: list[tuple[str, Path, Path]] = []
+        resolved_dirs: list[tuple[epath.Path, epath.Path]] = []
+        all_records: list[tuple[str, epath.Path, epath.Path]] = []
         for img_dir, msk_dir in directory_pairs:
-            img_path = Path(img_dir).resolve()
-            msk_path = Path(msk_dir).resolve()
+            img_path = _normalize_path(img_dir)
+            msk_path = _normalize_path(msk_dir)
             resolved_dirs.append((img_path, msk_path))
             all_records.extend(_pair_directory(img_path, msk_path, allowed_exts, strict=strict))
         if not all_records:
@@ -144,7 +160,7 @@ class SegmentationDirectorySource(grain.sources.RandomAccessDataSource[dict[str,
         return tuple(stem for stem, _, _ in self._records)
 
     @property
-    def pairs(self) -> tuple[tuple[Path, Path], ...]:
+    def pairs(self) -> tuple[tuple[epath.Path, epath.Path], ...]:
         """Deterministically ordered ``(image_path, mask_path)`` pairs."""
         return tuple((img_path, msk_path) for _, img_path, msk_path in self._records)
 
@@ -156,9 +172,9 @@ class SegmentationDirectorySource(grain.sources.RandomAccessDataSource[dict[str,
             msg = f"Index {index} out of bounds for dataset of size {len(self._records)}."
             raise IndexError(msg)
         _, image_path, mask_path = self._records[index]
-        with Image.open(image_path) as img_file:
+        with image_path.open("rb") as img_handle, Image.open(img_handle) as img_file:
             image = np.asarray(img_file.convert("RGB"), dtype=np.uint8)
-        with Image.open(mask_path) as msk_file:
+        with mask_path.open("rb") as msk_handle, Image.open(msk_handle) as msk_file:
             mask = np.asarray(msk_file.convert("L"), dtype=np.uint8)
         return {"image": image, "mask": mask}
 

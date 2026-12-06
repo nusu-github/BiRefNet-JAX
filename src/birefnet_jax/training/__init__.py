@@ -3,7 +3,10 @@
 Canonical import path: ``birefnet_jax.training``.
 """
 
-from birefnet_jax.training._checkpoint import TrainingCheckpointer
+from birefnet_jax.training._checkpoint import (
+    GrainIteratorCheckpointable,
+    TrainingCheckpointer,
+)
 from birefnet_jax.training._config import (
     BiRefNetTrainConfig,
     CheckpointConfig,
@@ -38,6 +41,7 @@ __all__ = [
     "CheckpointConfig",
     "DataParallelMesh",
     "EMAConfig",
+    "GrainIteratorCheckpointable",
     "LRScheduleType",
     "OptimizerConfig",
     "TrainResult",

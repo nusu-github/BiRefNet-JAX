@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import nnx
+from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
 from birefnet_jax.losses import (
     PixLossConfig,
@@ -19,12 +20,32 @@ from birefnet_jax.losses import (
 from birefnet_jax.training._ema import ema_model, update_ema_state
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from birefnet_jax.models import BiRefNet
     from birefnet_jax.training._sharding import DataParallelMesh
 
 _DEFAULT_LOSS_CONFIG = PixLossConfig.dis5k()
+
+
+def _explicit_mesh_for(arr: jax.Array) -> AbstractMesh | None:
+    """Return the array's ``AbstractMesh`` if any of its axes use ``AxisType.Explicit``."""
+    sharding = jax.typeof(arr).sharding
+    mesh = getattr(sharding, "mesh", None)
+    if mesh is not None and any(axis_type is AxisType.Explicit for axis_type in mesh.axis_types):
+        return mesh
+    return None
+
+
+def _run_auto_axes[TIn, TOut](
+    fn: Callable[[TIn], TOut],
+    arg: TIn,
+    *,
+    out_sharding: Any,
+) -> TOut:
+    """Invoke ``jax.sharding.auto_axes`` with a concrete callable signature for type checkers."""
+    wrapped = cast("Callable[[TIn], TOut]", jax.sharding.auto_axes(fn, out_sharding=out_sharding))
+    return wrapped(arg)
 
 
 class TrainStepMetrics(NamedTuple):
@@ -63,7 +84,8 @@ def birefnet_train_step(
     """Execute one donated, JIT-compiled BiRefNet training step.
 
     Buffer-donates ``model``, ``optimizer``, and ``ema_state`` so XLA aliases their
-    updated outputs in-place without duplicating parameter memory.
+    updated outputs in-place without duplicating parameter memory. Supports both
+    unsharded/Auto meshes and ``AxisType.Explicit`` data-parallel meshes.
 
     Args:
         model: Live :class:`BiRefNet` module updated in-place.
@@ -78,42 +100,111 @@ def birefnet_train_step(
     Returns:
         Tuple ``(metrics, next_ema_state)``.
     """
+    explicit_mesh = _explicit_mesh_for(images)
+    model_graphdef, model_state = nnx.split(model)
+    opt_graphdef, opt_state = nnx.split(optimizer)
 
-    def _loss_fn(mod: BiRefNet) -> tuple[jax.Array, dict[str, jax.Array]]:
-        out = mod(images, train=True)
-        cls_logits = (out.class_logits,) if out.class_logits is not None else ()
-        return compute_birefnet_loss(
-            out.preds,
-            masks,
-            gdt_preds=out.gdt_preds,
-            gdt_labels=out.gdt_labels,
-            cls_logits=cls_logits,
-            cls_targets=cls_targets,
-            config=loss_config,
+    def _run_step(
+        args: tuple[
+            nnx.State,
+            nnx.State,
+            nnx.State | None,
+            jax.Array,
+            jax.Array,
+            float | jax.Array,
+            jax.Array | None,
+        ],
+    ) -> tuple[
+        nnx.State,
+        nnx.State,
+        nnx.State | None,
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    ]:
+        (
+            cur_model_state,
+            cur_opt_state,
+            cur_ema_state,
+            batch_images,
+            batch_masks,
+            decay,
+            targets,
+        ) = args
+        mod = nnx.merge(model_graphdef, cur_model_state)
+        opt = nnx.merge(opt_graphdef, cur_opt_state)
+
+        def _loss_fn(m: BiRefNet) -> tuple[jax.Array, dict[str, jax.Array]]:
+            out = m(batch_images, train=True)
+            cls_logits = (out.class_logits,) if out.class_logits is not None else ()
+            return compute_birefnet_loss(
+                out.preds,
+                batch_masks,
+                gdt_preds=out.gdt_preds,
+                gdt_labels=out.gdt_labels,
+                cls_logits=cls_logits,
+                cls_targets=targets,
+                config=loss_config,
+            )
+
+        (total_loss, breakdown), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
+        grad_norm = optax.tree.norm(grads)
+        opt.update(mod, grads)
+
+        decay_arr = jnp.asarray(decay, dtype=jnp.float32)
+        next_ema = (
+            update_ema_state(cur_ema_state, mod, decay=decay_arr)
+            if cur_ema_state is not None
+            else None
         )
+        raw_metrics = (
+            total_loss,
+            breakdown.get("loss_pix", total_loss),
+            breakdown.get("loss_gdt", jnp.array(0.0, dtype=jnp.float32)),
+            grad_norm,
+            decay_arr,
+        )
+        return nnx.state(mod), nnx.state(opt), next_ema, raw_metrics
 
-    (total_loss, breakdown), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(model)
-    grad_norm = optax.tree.norm(grads)
-    optimizer.update(model, grads)
+    packed_args = (model_state, opt_state, ema_state, images, masks, ema_decay, cls_targets)
+    if explicit_mesh is not None:
+        replicated = NamedSharding(explicit_mesh, PartitionSpec())
+        out_sharding = (
+            jax.tree.map(lambda _: replicated, model_state),
+            jax.tree.map(lambda _: replicated, opt_state),
+            jax.tree.map(lambda _: replicated, ema_state) if ema_state is not None else None,
+            (replicated, replicated, replicated, replicated, replicated),
+        )
+        with jax.sharding.use_abstract_mesh(explicit_mesh):
+            new_model_state, new_opt_state, next_ema, raw_metrics = _run_auto_axes(
+                _run_step,
+                packed_args,
+                out_sharding=out_sharding,
+            )
+    else:
+        new_model_state, new_opt_state, next_ema, raw_metrics = _run_step(packed_args)
 
-    decay_arr = jnp.asarray(ema_decay, dtype=jnp.float32)
-    next_ema = (
-        update_ema_state(ema_state, model, decay=decay_arr) if ema_state is not None else None
-    )
-
-    metrics = TrainStepMetrics(
-        total_loss=total_loss,
-        loss_pix=breakdown.get("loss_pix", total_loss),
-        loss_gdt=breakdown.get("loss_gdt", jnp.array(0.0, dtype=jnp.float32)),
-        grad_norm=grad_norm,
-        ema_decay=decay_arr,
-    )
+    nnx.update(model, new_model_state)
+    nnx.update(optimizer, new_opt_state)
+    metrics = TrainStepMetrics(*raw_metrics)
     return metrics, next_ema
 
 
 @nnx.jit
 def evaluate_birefnet_step(model: BiRefNet, images: jax.Array) -> jax.Array:
     """Run deterministic eval forward pass and return foreground probabilities ``(B, H, W, 1)``."""
+    explicit_mesh = _explicit_mesh_for(images)
+    if explicit_mesh is not None:
+        model_graphdef, model_state = nnx.split(model)
+        out_sharding = jax.typeof(images).sharding
+
+        def _forward(args: tuple[nnx.State, jax.Array]) -> jax.Array:
+            cur_state, batch_images = args
+            mod = nnx.merge(model_graphdef, cur_state)
+            out = mod(batch_images, train=False)
+            return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
+
+        with jax.sharding.use_abstract_mesh(explicit_mesh):
+            return _run_auto_axes(_forward, (model_state, images), out_sharding=out_sharding)
+
     out = model(images, train=False)
     return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
 

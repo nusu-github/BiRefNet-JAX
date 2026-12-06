@@ -50,6 +50,8 @@ class OptimizerConfig:
         decay_milestones: Step indices at which ``MULTISTEP`` decays LR by ``decay_rate``.
         decay_rate: Multiplicative LR decay factor at each milestone.
         grad_clip_norm: Global gradient L2 norm clip threshold; ``None`` disables clipping.
+        grad_accum_steps: Micro-batch gradient accumulation steps via ``optax.MultiSteps``
+            (``1`` updates every step).
         backbone_lr_scale: Multiplier on ``learning_rate`` for backbone (``bb.*``) parameters.
         freeze_backbone: When ``True``, freezes all ``bb.*`` parameters via ``optax.set_to_zero``.
     """
@@ -65,6 +67,7 @@ class OptimizerConfig:
     decay_milestones: tuple[int, ...] = ()
     decay_rate: float = 0.5
     grad_clip_norm: float | None = 1.0
+    grad_accum_steps: int = 1
     backbone_lr_scale: float = 1.0
     freeze_backbone: bool = False
 
@@ -83,6 +86,9 @@ class OptimizerConfig:
             raise ValueError(msg)
         if self.grad_clip_norm is not None and self.grad_clip_norm <= 0.0:
             msg = f"grad_clip_norm must be positive or None, got {self.grad_clip_norm}."
+            raise ValueError(msg)
+        if self.grad_accum_steps < 1:
+            msg = f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}."
             raise ValueError(msg)
         if self.backbone_lr_scale < 0.0:
             msg = f"backbone_lr_scale must be non-negative, got {self.backbone_lr_scale}."
@@ -114,14 +120,16 @@ class EMAConfig:
 
 @dataclass(frozen=True, slots=True)
 class CheckpointConfig:
-    """Orbax composite checkpointing configuration.
+    """Orbax v1 composite checkpointing configuration.
 
     Attributes:
-        directory: Target directory managed by ``orbax.checkpoint.CheckpointManager``.
+        directory: Target directory managed by ``orbax.checkpoint.experimental.v1``.
         save_interval_steps: Save cadence in optimization steps.
         max_to_keep: Maximum number of checkpoints retained on disk.
         enable_async: Whether Orbax writes checkpoints asynchronously in background threads.
         resume: Whether :func:`train_birefnet` restores from the latest checkpoint when present.
+        use_ocdbt: Whether Orbax uses the OCDBT array storage format (can be disabled for
+            small models where B+tree merge overhead is unnecessary).
     """
 
     directory: str | Path = "checkpoints"
@@ -129,6 +137,7 @@ class CheckpointConfig:
     max_to_keep: int = 3
     enable_async: bool = True
     resume: bool = True
+    use_ocdbt: bool = True
 
     def __post_init__(self) -> None:
         if self.save_interval_steps <= 0:
@@ -283,26 +292,38 @@ def build_optimizer_tx(
     config: OptimizerConfig,
     total_steps: int,
 ) -> optax.GradientTransformation:
-    """Construct a declarative Optax transformation supporting backbone freeze and LR scaling.
+    """Construct a declarative Optax transformation supporting backbone freeze, LR scaling,
+    and gradient accumulation.
 
     Uses ``optax.multi_transform`` to partition ``bb.*`` parameters from decoder
-    parameters without mutating module state or manually masking gradients.
+    parameters without mutating module state or manually masking gradients, and wraps
+    with ``optax.MultiSteps`` when ``config.grad_accum_steps > 1``.
     """
-    decoder_sched = build_lr_schedule(config, total_steps, lr_scale=1.0)
+    effective_steps = max(1, total_steps // config.grad_accum_steps)
+    decoder_sched = build_lr_schedule(config, effective_steps, lr_scale=1.0)
     decoder_tx = _make_adamw_chain(config, decoder_sched)
 
     if config.freeze_backbone:
         backbone_tx: optax.GradientTransformation = optax.set_to_zero()
+        tx: optax.GradientTransformation = optax.multi_transform(
+            {"backbone": backbone_tx, "decoder": decoder_tx},
+            _label_backbone_vs_decoder,
+        )
     elif config.backbone_lr_scale != 1.0:
-        bb_sched = build_lr_schedule(config, total_steps, lr_scale=config.backbone_lr_scale)
+        bb_sched = build_lr_schedule(config, effective_steps, lr_scale=config.backbone_lr_scale)
         backbone_tx = _make_adamw_chain(config, bb_sched)
+        tx = optax.multi_transform(
+            {"backbone": backbone_tx, "decoder": decoder_tx},
+            _label_backbone_vs_decoder,
+        )
     else:
-        return decoder_tx
+        tx = decoder_tx
 
-    return optax.multi_transform(
-        {"backbone": backbone_tx, "decoder": decoder_tx},
-        _label_backbone_vs_decoder,
-    )
+    if config.grad_accum_steps > 1:
+        return optax.MultiSteps(
+            tx, every_k_schedule=config.grad_accum_steps
+        ).gradient_transformation()
+    return tx
 
 
 def resolve_finetune_loss_config(

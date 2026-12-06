@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 import yaml
 from flax import nnx
+from jax.sharding import AxisType, PartitionSpec
+from orbax.checkpoint.experimental import v1 as ocp_v1
 
 from birefnet_jax.backbones import SwinConfig
 from birefnet_jax.data import AugmentConfig, SegmentationDatasetConfig, build_segmentation_dataset
@@ -23,6 +25,7 @@ from birefnet_jax.training import (
     BiRefNetTrainConfig,
     CheckpointConfig,
     EMAConfig,
+    GrainIteratorCheckpointable,
     LRScheduleType,
     OptimizerConfig,
     TrainingCheckpointer,
@@ -261,7 +264,11 @@ def test_freeze_backbone_keeps_bb_bit_identical_while_decoder_updates() -> None:
     assert any(not np.allclose(b, a) for b, a in zip(dec_before, dec_after, strict=True))
 
 
-def test_orbax_composite_checkpoint_save_and_deterministic_resume(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_ocdbt", [True, False])
+def test_orbax_composite_checkpoint_save_and_deterministic_resume(
+    tmp_path: Path,
+    use_ocdbt: bool,
+) -> None:
     source = _SyntheticSegSource(count=12, size=64)
     aug = AugmentConfig(image_size=(64, 64), enable_augment=False)
     data_cfg = SegmentationDatasetConfig(
@@ -275,7 +282,7 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(tmp_path: Path
         num_threads=0,
         prefetch_buffer_size=0,
     )
-    ckpt_dir = tmp_path / "orbax_ckpts"
+    ckpt_dir = tmp_path / f"orbax_ckpts_ocdbt_{use_ocdbt}"
     train_cfg = BiRefNetTrainConfig(
         model=_tiny_model_config(),
         loss=PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
@@ -287,6 +294,7 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(tmp_path: Path
             max_to_keep=2,
             enable_async=False,
             resume=True,
+            use_ocdbt=use_ocdbt,
         ),
         train_data=data_cfg,
         val_data=SegmentationDatasetConfig(
@@ -323,6 +331,7 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(tmp_path: Path
         )
     )
     fresh_iter = iter(build_segmentation_dataset(data_cfg, source=source))
+    assert isinstance(GrainIteratorCheckpointable(fresh_iter), ocp_v1.StatefulCheckpointable)
     ref_iter = iter(build_segmentation_dataset(data_cfg, source=source))
     for _ in range(2):
         next(ref_iter)
@@ -386,6 +395,12 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(tmp_path: Path
 def test_data_parallel_mesh_single_gpu_and_two_device_cpu_spmd() -> None:
     mesh = create_data_parallel_sharding()
     assert mesh.num_devices >= 1
+    assert mesh.is_explicit is True
+    assert mesh.mesh.axis_types == (AxisType.Explicit,)
+
+    auto_mesh = create_data_parallel_sharding(explicit=False)
+    assert auto_mesh.is_explicit is False
+    assert auto_mesh.mesh.axis_types == (AxisType.Auto,)
 
     batch = {
         "image": np.zeros((mesh.num_devices * 2, 16, 16, 3), dtype=np.float32),
@@ -393,23 +408,190 @@ def test_data_parallel_mesh_single_gpu_and_two_device_cpu_spmd() -> None:
     }
     sharded = mesh.shard_batch(batch)
     assert sharded["image"].shape == (mesh.num_devices * 2, 16, 16, 3)
+    assert jax.typeof(sharded["image"]).sharding.spec == PartitionSpec("data", None, None, None)
+    assert jax.typeof(sharded["image"]).sharding.mesh.axis_types == (AxisType.Explicit,)
 
-    # Verify multi-device SPMD batch sharding on 2 simulated CPU devices.
+    local_sharded = mesh.shard_process_local_batch(
+        {
+            "image": batch["image"],
+            "weight": np.asarray(1.0, dtype=np.float32),
+        }
+    )
+    assert jax.typeof(local_sharded["image"]).sharding.spec == PartitionSpec(
+        "data", None, None, None
+    )
+    assert jax.typeof(local_sharded["weight"]).sharding.spec == PartitionSpec()
+
+    # Verify Explicit Sharding SPMD training + evaluation on 2 simulated CPU devices.
     env = os.environ.copy()
     env["JAX_PLATFORMS"] = "cpu"
     env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
-    code = (
-        "import numpy as np; "
-        "from birefnet_jax.training import create_data_parallel_sharding; "
-        "m = create_data_parallel_sharding(); "
-        "assert m.num_devices == 2; "
-        "b = m.shard_batch({'image': np.ones((4, 8, 8, 3), dtype=np.float32)}); "
-        "shards = b['image'].addressable_shards; "
-        "assert len(shards) == 2; "
-        "assert all(s.data.shape == (2, 8, 8, 3) for s in shards)"
-    )
+    code = """
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import AxisType, PartitionSpec
+from birefnet_jax.backbones import SwinConfig
+from birefnet_jax.losses import PixLossConfig
+from birefnet_jax.models import BackboneName, BiRefNetConfig, DecoderAttentionType
+from birefnet_jax.training import (
+    BiRefNetTrainConfig,
+    EMAConfig,
+    OptimizerConfig,
+    birefnet_train_step,
+    create_data_parallel_sharding,
+    create_train_state,
+    evaluate_birefnet_step,
+)
+
+m = create_data_parallel_sharding()
+assert m.num_devices == 2
+assert m.is_explicit is True
+assert m.mesh.axis_types == (AxisType.Explicit,)
+
+cfg = BiRefNetTrainConfig(
+    model=BiRefNetConfig(
+        backbone=BackboneName.SWIN_V1_T,
+        backbone_config=SwinConfig(
+            embed_dim=16,
+            depths=(2, 2, 2, 2),
+            num_heads=(2, 2, 4, 8),
+            window_size=4,
+            mlp_ratio=2.0,
+            drop_path_rate=0.0,
+        ),
+        dec_att=DecoderAttentionType.NONE,
+    ),
+    loss=PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
+    optimizer=OptimizerConfig(learning_rate=1e-3),
+    ema=EMAConfig(enabled=True, decay=0.9),
+    num_steps=2,
+)
+state = create_train_state(cfg, sharding=m)
+batch = m.shard_batch({
+    "image": np.ones((4, 64, 64, 3), dtype=np.float32),
+    "mask": np.ones((4, 64, 64, 1), dtype=np.float32),
+})
+assert jax.typeof(batch["image"]).sharding.spec == PartitionSpec("data", None, None, None)
+assert jax.typeof(batch["image"]).sharding.mesh.axis_types == (AxisType.Explicit,)
+shards = batch["image"].addressable_shards
+assert len(shards) == 2
+assert all(s.data.shape == (2, 64, 64, 3) for s in shards)
+
+metrics, next_ema = birefnet_train_step(
+    state.model,
+    state.optimizer,
+    state.ema_state,
+    batch["image"],
+    batch["mask"],
+    loss_config=cfg.loss,
+    ema_decay=jnp.asarray(0.9, dtype=jnp.float32),
+)
+assert bool(jnp.isfinite(metrics.total_loss))
+assert next_ema is not None
+
+probs = evaluate_birefnet_step(state.model, batch["image"])
+assert probs.shape == (4, 64, 64, 1)
+assert jax.typeof(probs).sharding.spec == PartitionSpec("data", None, None, None)
+"""
     proc = subprocess.run([sys.executable, "-c", code], env=env, check=False, capture_output=True)
     assert proc.returncode == 0, proc.stderr.decode()
+
+
+def test_grad_accum_steps_updates_every_k_steps_and_reduces_loss() -> None:
+    with pytest.raises(ValueError, match="grad_accum_steps"):
+        OptimizerConfig(grad_accum_steps=0)
+
+    cfg = BiRefNetTrainConfig(
+        model=_tiny_model_config(),
+        loss=PixLossConfig(bce=10.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
+        optimizer=OptimizerConfig(
+            learning_rate=3e-3,
+            weight_decay=1e-4,
+            schedule=LRScheduleType.CONSTANT,
+            grad_clip_norm=5.0,
+            grad_accum_steps=2,
+        ),
+        ema=EMAConfig(enabled=False),
+        num_steps=16,
+        seed=23,
+    )
+    state = create_train_state(cfg)
+    images, masks = _synthetic_batch(batch_size=2, size=64)
+
+    losses: list[float] = []
+    for step in range(1, 17):
+        params_before = [
+            np.asarray(leaf).copy() for leaf in jax.tree.leaves(nnx.state(state.model, nnx.Param))
+        ]
+        metrics, state.ema_state = birefnet_train_step(
+            state.model,
+            state.optimizer,
+            state.ema_state,
+            images,
+            masks,
+            loss_config=cfg.loss,
+            ema_decay=0.0,
+        )
+        losses.append(float(metrics.total_loss))
+        assert bool(jnp.isfinite(metrics.total_loss))
+        assert bool(jnp.isfinite(metrics.grad_norm))
+
+        params_after = [
+            np.asarray(leaf) for leaf in jax.tree.leaves(nnx.state(state.model, nnx.Param))
+        ]
+        changed = any(
+            not np.array_equal(before, after)
+            for before, after in zip(params_before, params_after, strict=True)
+        )
+        if step % 2 == 1:
+            assert not changed, f"Weights should not update on micro-step {step}"
+        else:
+            assert changed, f"Weights should update on accumulation step {step}"
+
+    assert losses[-1] < losses[0] * 0.7
+
+
+def test_train_birefnet_emits_xprof_trace_artifacts(tmp_path: Path) -> None:
+    source = _SyntheticSegSource(count=8, size=64)
+    aug = AugmentConfig(image_size=(64, 64), enable_augment=False)
+    data_cfg = SegmentationDatasetConfig(
+        image_dir=tmp_path,
+        mask_dir=tmp_path,
+        batch_size=2,
+        seed=3,
+        shuffle=False,
+        num_epochs=None,
+        augment=aug,
+        num_threads=0,
+        prefetch_buffer_size=0,
+    )
+    trace_dir = tmp_path / "xprof_trace"
+    cfg = BiRefNetTrainConfig(
+        model=_tiny_model_config(),
+        loss=PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
+        optimizer=OptimizerConfig(learning_rate=1e-3, grad_accum_steps=1),
+        ema=EMAConfig(enabled=False),
+        checkpoint=CheckpointConfig(
+            directory=tmp_path / "trace_ckpts",
+            save_interval_steps=2,
+            enable_async=False,
+            resume=False,
+            use_ocdbt=False,
+        ),
+        train_data=data_cfg,
+        num_steps=2,
+        eval_interval_steps=0,
+        seed=7,
+    )
+
+    result = train_birefnet(cfg, train_source=source, trace_dir=trace_dir)
+    assert result.final_step == 2
+    trace_files = [p for p in trace_dir.rglob("*") if p.is_file()]
+    assert trace_files, f"Expected XProf trace files under {trace_dir}"
+    assert any(
+        p.name.endswith(".xplane.pb") or p.name.endswith(".trace.json.gz") for p in trace_files
+    )
 
 
 def test_yaml_train_config_and_finetune_loss_schedule(tmp_path: Path) -> None:
@@ -425,11 +607,16 @@ def test_yaml_train_config_and_finetune_loss_schedule(tmp_path: Path) -> None:
             "learning_rate": 5e-5,
             "schedule": "multistep",
             "decay_milestones": [50, 80],
+            "grad_accum_steps": 4,
             "backbone_lr_scale": 0.1,
             "freeze_backbone": False,
         },
         "ema": {"enabled": True, "decay": 0.995, "warmup_steps": 10},
-        "checkpoint": {"directory": str(tmp_path / "ckpts"), "save_interval_steps": 25},
+        "checkpoint": {
+            "directory": str(tmp_path / "ckpts"),
+            "save_interval_steps": 25,
+            "use_ocdbt": False,
+        },
         "num_steps": 100,
         "finetune_last_epochs": -2,
         "steps_per_epoch": 10,
@@ -442,7 +629,9 @@ def test_yaml_train_config_and_finetune_loss_schedule(tmp_path: Path) -> None:
     assert loaded.model.remat is True
     assert loaded.optimizer.schedule is LRScheduleType.MULTISTEP
     assert loaded.optimizer.decay_milestones == (50, 80)
+    assert loaded.optimizer.grad_accum_steps == 4
     assert loaded.optimizer.backbone_lr_scale == pytest.approx(0.1)
+    assert loaded.checkpoint.use_ocdbt is False
 
     # Fine-tuning schedule: 100 steps / 10 steps_per_epoch = 10 epochs; last 2 are epochs 9 & 10.
     base = PixLossConfig.general()

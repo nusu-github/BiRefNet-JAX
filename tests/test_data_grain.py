@@ -7,6 +7,7 @@ import grain
 import numpy as np
 import orbax.checkpoint as ocp
 import pytest
+from etils import epath
 from PIL import Image
 
 from birefnet_jax.data import (
@@ -19,6 +20,7 @@ from birefnet_jax.data import (
     apply_segmentation_transforms,
     build_segmentation_dataset,
 )
+from birefnet_jax.data._source import _normalize_path
 
 
 def _write_synthetic_dataset(
@@ -300,3 +302,116 @@ def test_grain_pipeline_exact_orbax_checkpoint_resume(tmp_path: Path) -> None:
         actual = next(resumed_iter)
         np.testing.assert_array_equal(actual["image"], expected["image"])
         np.testing.assert_array_equal(actual["mask"], expected["mask"])
+
+
+def test_directory_source_uses_epath_and_preserves_cloud_uris(tmp_path: Path) -> None:
+    im_dir, gt_dir = _write_synthetic_dataset(tmp_path / "epath_ds", num_samples=4, size=(24, 24))
+    src = SegmentationDirectorySource(epath.Path(im_dir), epath.Path(gt_dir))
+    assert len(src) == 4
+    assert all(
+        isinstance(im_p, epath.Path) and isinstance(gt_p, epath.Path) for im_p, gt_p in src.pairs
+    )
+    assert src[0]["image"].shape == (24, 24, 3)
+
+    # Cloud URIs such as gs:// must not be mangled via local Path.resolve().
+    gcs_path = _normalize_path("gs://birefnet-bucket/datasets/dis5k/im")
+    assert isinstance(gcs_path, epath.Path)
+    assert str(gcs_path) == "gs://birefnet-bucket/datasets/dis5k/im"
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_grain_pipeline_deterministic_process_sharding_disjointness(
+    tmp_path: Path,
+    shuffle: bool,
+) -> None:
+    num_samples = 12
+    im_dir, gt_dir = _write_synthetic_dataset(
+        tmp_path / f"sharded_shuffle_{shuffle}",
+        num_samples=num_samples,
+        size=(32, 32),
+    )
+    aug = AugmentConfig(image_size=(32, 32), enable_augment=False)
+
+    def _collect_fingerprints(shard_index: int | None, shard_count: int | None) -> list[bytes]:
+        cfg = SegmentationDatasetConfig(
+            image_dir=im_dir,
+            mask_dir=gt_dir,
+            batch_size=1,
+            seed=42,
+            shuffle=shuffle,
+            num_epochs=1,
+            drop_remainder=False,
+            augment=aug,
+            num_threads=0,
+            prefetch_buffer_size=0,
+            shard_index=shard_index,
+            shard_count=shard_count,
+        )
+        return [batch["image"].tobytes() for batch in build_segmentation_dataset(cfg)]
+
+    full_ids = _collect_fingerprints(None, None)
+    shard0_ids = _collect_fingerprints(0, 2)
+    shard1_ids = _collect_fingerprints(1, 2)
+
+    assert len(full_ids) == num_samples
+    assert len(shard0_ids) == num_samples // 2
+    assert len(shard1_ids) == num_samples // 2
+    assert set(shard0_ids).isdisjoint(set(shard1_ids))
+    assert set(shard0_ids) | set(shard1_ids) == set(full_ids)
+
+    # Sharding config validation rejects inconsistent or out-of-range shard parameters.
+    with pytest.raises(ValueError, match="both be set"):
+        SegmentationDatasetConfig(image_dir=im_dir, mask_dir=gt_dir, shard_index=0)
+    with pytest.raises(ValueError, match="shard_index"):
+        SegmentationDatasetConfig(image_dir=im_dir, mask_dir=gt_dir, shard_index=2, shard_count=2)
+
+
+def test_grain_pipeline_mp_prefetch(tmp_path: Path) -> None:
+    im_dir, gt_dir = _write_synthetic_dataset(tmp_path / "mp_data", num_samples=8, size=(32, 32))
+    aug = AugmentConfig(image_size=(32, 32), enable_augment=True, enable_flip=True)
+
+    base_cfg = SegmentationDatasetConfig(
+        image_dir=im_dir,
+        mask_dir=gt_dir,
+        batch_size=2,
+        seed=17,
+        shuffle=True,
+        num_epochs=1,
+        drop_remainder=True,
+        augment=aug,
+        num_threads=0,
+        prefetch_buffer_size=0,
+        worker_count=0,
+    )
+    mp_cfg = SegmentationDatasetConfig(
+        image_dir=im_dir,
+        mask_dir=gt_dir,
+        batch_size=2,
+        seed=17,
+        shuffle=True,
+        num_epochs=1,
+        drop_remainder=True,
+        augment=aug,
+        num_threads=0,
+        prefetch_buffer_size=0,
+        worker_count=2,
+        per_worker_buffer_size=2,
+    )
+
+    ref_batches = [
+        {"image": b["image"].copy(), "mask": b["mask"].copy()}
+        for b in build_segmentation_dataset(base_cfg)
+    ]
+    mp_batches = [
+        {"image": b["image"].copy(), "mask": b["mask"].copy()}
+        for b in build_segmentation_dataset(mp_cfg)
+    ]
+
+    assert len(mp_batches) == 4
+    assert len(mp_batches) == len(ref_batches)
+    for ref, actual in zip(ref_batches, mp_batches, strict=True):
+        assert actual["image"].shape == (2, 32, 32, 3)
+        assert actual["mask"].shape == (2, 32, 32, 1)
+        assert bool(np.all(np.isfinite(actual["image"])))
+        np.testing.assert_array_equal(actual["image"], ref["image"])
+        np.testing.assert_array_equal(actual["mask"], ref["mask"])
