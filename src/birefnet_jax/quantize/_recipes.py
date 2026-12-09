@@ -378,6 +378,13 @@ def _resolve_divisor_tile(dim: int, target_tile: int | float | None) -> int | fl
     return None
 
 
+def _with_float32_scale(val: Any) -> Any:
+    """Promote a ``QArray``'s scale to float32 so int32/fp32 accumulators never overflow float16."""
+    if isinstance(val, qarray.QArray) and val.scale.dtype == jnp.float16:
+        return dataclasses.replace(val, scale=val.scale.astype(jnp.float32))
+    return val
+
+
 def _make_with_aux(
     arr: qarray.QArray, how: qarray.HowToQuantize
 ) -> boxed_param.WithAux[qarray.QArray]:
@@ -537,20 +544,21 @@ class _AnalyticalPtqProvider(qwix.PtqProvider):
                 **kwargs,
             )
 
-        # For FP8 x FP8 with FP16 scales, accumulate in FP32 to prevent unscaled E4M3 (max 448)
-        # dot products from overflowing FP16 (max 65504) prior to output rescaling.
+        # For quantized QArray x QArray ops with FP16 inputs/scales, keep post-GEMM rescaling in
+        # float32 (and FP32 accumulation for FP8) because JAX promotes ``int32 * float16`` to
+        # ``float16``, overflowing integer accumulators > 65504 to inf/NaN prior to rescaling.
         acc_type = preferred_element_type
         if (
-            acc_type is None
-            and isinstance(lhs_val, qarray.QArray)
+            isinstance(lhs_val, qarray.QArray)
             and isinstance(rhs_val, qarray.QArray)
             and lhs_orig_dtype == jnp.float16
-            and "float8" in jnp.dtype(rhs_val.qvalue.dtype).name
+            and not self._gpu_act_dequant_fallback
         ):
-            acc_type = jnp.float32
+            if acc_type is None and "float8" in jnp.dtype(rhs_val.qvalue.dtype).name:
+                acc_type = jnp.float32
             out = self._dot_general_fn(
-                lhs_val,
-                rhs_val,
+                _with_float32_scale(lhs_val),
+                _with_float32_scale(rhs_val),
                 dimension_numbers,
                 preferred_element_type=acc_type,
                 out_sharding=out_sharding,
@@ -691,6 +699,17 @@ class _AnalyticalPtqProvider(qwix.PtqProvider):
                 preferred_element_type=preferred_element_type,
                 out_sharding=out_sharding,
             )
+        if (
+            isinstance(lhs_val, qarray.QArray)
+            and isinstance(rhs_val, qarray.QArray)
+            and lhs_orig_dtype == jnp.float16
+            and not self._gpu_act_dequant_fallback
+        ):
+            return self._einsum_fn(
+                einsum_str,
+                _with_float32_scale(lhs_val),
+                _with_float32_scale(rhs_val),
+            ).astype(lhs_orig_dtype)
         return self._einsum_fn(einsum_str, lhs_val, rhs_val)
 
     def conv_general_dilated(
@@ -827,6 +846,29 @@ class _AnalyticalPtqProvider(qwix.PtqProvider):
                 preferred_element_type=preferred_element_type,
                 out_sharding=out_sharding,
             )
+
+        lhs_orig_dtype = lhs.dtype
+        acc_type = preferred_element_type
+        if (
+            lhs_orig_dtype == jnp.float16
+            and isinstance(lhs_q, qarray.QArray)
+            and isinstance(rhs_val, qarray.QArray)
+        ):
+            if acc_type is None and "float8" in jnp.dtype(rhs_val.qvalue.dtype).name:
+                acc_type = jnp.float32
+            return self._conv_general_dilated_fn(
+                _with_float32_scale(lhs_q),
+                _with_float32_scale(rhs_val),
+                window_strides,
+                padding,
+                lhs_dilation,
+                rhs_dilation,
+                dnums,
+                feature_group_count,
+                batch_group_count,
+                preferred_element_type=acc_type,
+                out_sharding=out_sharding,
+            ).astype(lhs_orig_dtype)
 
         return self._conv_general_dilated_fn(
             lhs_q,
