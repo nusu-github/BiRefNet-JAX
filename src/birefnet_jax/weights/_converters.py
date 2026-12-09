@@ -173,7 +173,7 @@ def load_birefnet_weights(
     loaded_targets: set[str] = set()
     unexpected_keys: list[str] = []
     skipped_keys: list[str] = []
-    updates: dict[str, jax.Array] = {}
+    pending_host: dict[str, np.ndarray] = {}
 
     for raw_key, raw_tensor in state_dict.items():
         clean_key = _strip_wrapper_prefixes(raw_key)
@@ -202,7 +202,7 @@ def load_birefnet_weights(
             )
             raise ValueError(msg)
 
-        updates[nnx_key] = jnp.asarray(converted, dtype=target_var[...].dtype)
+        pending_host[nnx_key] = converted
         loaded_targets.add(nnx_key)
 
     missing_keys = sorted(set(target_vars.keys()) - loaded_targets)
@@ -216,11 +216,14 @@ def load_birefnet_weights(
         )
         raise ValueError(msg)
 
-    for nnx_key, value in updates.items():
-        target_vars[nnx_key][...] = value
+    # Stream host arrays into NNX variables one tensor at a time so accelerator HBM
+    # never holds two complete copies of 220M+ parameters simultaneously.
+    for nnx_key, host_arr in pending_host.items():
+        target_var = target_vars[nnx_key]
+        target_var[...] = jnp.asarray(host_arr, dtype=target_var[...].dtype)
 
     return WeightLoadReport(
-        loaded_count=len(updates),
+        loaded_count=len(pending_host),
         missing_keys=tuple(missing_keys),
         unexpected_keys=tuple(unexpected_sorted),
         skipped_keys=tuple(sorted(skipped_keys)),

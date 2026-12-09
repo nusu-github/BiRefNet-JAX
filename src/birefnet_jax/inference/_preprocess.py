@@ -14,6 +14,8 @@ from birefnet_jax.types import ImageNHWC, MaskNHWC
 
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+_MEAN_F32: np.ndarray = np.asarray(IMAGENET_MEAN, dtype=np.float32).reshape(1, 1, 3)
+_INV_STD_F32: np.ndarray = (1.0 / np.asarray(IMAGENET_STD, dtype=np.float32)).reshape(1, 1, 3)
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
 
 
@@ -50,18 +52,19 @@ def _normalize_single_rgb(
         raise ValueError(msg)
 
     if img_rgb.dtype == np.uint8:
-        img_f32 = img_rgb.astype(np.float32) / 255.0
-    else:
         img_f32 = img_rgb.astype(np.float32)
+        img_f32 *= 1.0 / 255.0
+    else:
+        img_f32 = np.array(img_rgb, dtype=np.float32, copy=True)
         if img_f32.size > 0 and float(np.max(img_f32)) > 1.0:
-            img_f32 = img_f32 / 255.0
+            img_f32 *= 1.0 / 255.0
 
     if img_f32.shape[0] != target_h or img_f32.shape[1] != target_w:
         img_f32 = cv2.resize(img_f32, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
-    mean = np.asarray(IMAGENET_MEAN, dtype=np.float32).reshape(1, 1, 3)
-    std = np.asarray(IMAGENET_STD, dtype=np.float32).reshape(1, 1, 3)
-    return (img_f32 - mean) / std
+    img_f32 -= _MEAN_F32
+    img_f32 *= _INV_STD_F32
+    return img_f32
 
 
 def preprocess_image(

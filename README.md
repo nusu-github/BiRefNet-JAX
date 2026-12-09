@@ -4,12 +4,12 @@ High-resolution dichotomous image segmentation (**BiRefNet v1**) implemented nat
 
 ## Architecture & Stack
 
-- **JAX + XLA**: Pure-array NHWC execution (`[B, H, W, C]`), JIT compilation, exact `align_corners=True` bilinear resizing, memory-efficient `jax.lax.scan` + `jax.checkpoint` deformable convolutions, buffer donation, multi-host SPMD `AxisType.Explicit` data parallelism (`jax.make_mesh`), and XProf `StepTraceAnnotation` profiling.
-- **Flax NNX (`flax.nnx`)**: Explicit-state modules for Swin Transformer v1 (`swin_v1_t/s/b/l`), Pyramid Vision Transformer v2 (`pvt_v2_b0/b1/b2/b5`), `ASPP` / `ASPPDeformable`, Bilateral Reference decoder, and Gradient-guided Decoder Training (GDT), with per-stage `nnx.remat` activation checkpointing.
+- **JAX + XLA**: Pure-array NHWC execution (`[B, H, W, C]`), JIT compilation, exact `align_corners=True` bilinear resizing, bounded-memory `jax.lax.map` chunked Swin/PVTv2 attention, MLP, deformable convolutions, and full-resolution patch strips, buffer donation, multi-host SPMD `AxisType.Explicit` data parallelism (`jax.make_mesh`), and XProf `StepTraceAnnotation` profiling.
+- **Flax NNX (`flax.nnx`)**: Explicit-state modules for Swin Transformer v1 (`swin_v1_t/s/b/l`), Pyramid Vision Transformer v2 (`pvt_v2_b0/b1/b2/b5`), `ASPP` / `ASPPDeformable`, Bilateral Reference decoder, Gradient-guided Decoder Training (GDT), exact eval `BatchNorm` folding (`fold_eval_batch_norms`), CPU-staged zero-duplication checkpoint loading, and per-stage `nnx.remat` activation checkpointing.
 - **Optax**: AdamW with cosine/multistep/constant schedules, global gradient clipping, gradient accumulation via `optax.MultiSteps`, and declarative `optax.multi_transform` backbone learning-rate scaling or freezing.
 - **Orbax Checkpoint (`v1`)**: Atomic, asynchronous checkpointing with configurable OCDBT (`use_ocdbt`) saving model parameters, `BatchNorm` statistics, dropout RNG state, optimizer state, EMA shadow state, and Grain iterator state (`GrainIteratorCheckpointable`).
 - **Grain**: Deterministic, checkpointable `RandomAccessDataSource` -> `MapDataset` -> `IterDataset` pipelines with `etils.epath` local/`gs://` storage support, multi-host process sharding, multiprocessing prefetch (`mp_prefetch`), and joint image/mask augmentations.
-- **Qwix & Export**: Non-intrusive PTQ/QAT quantization with sensitive-layer exclusions (`exclude_modules`, `QuantRecipe.birefnet_safe`), real-image calibration, MAE/IoU quality evaluation, multi-platform StableHLO serialization (`cpu`, `cuda`, `tpu`), stateless StableHLO + Orbax TensorStore serving bundles (`--format orbax`), raw `PJRT_Client_DeserializeAndLoad`-compatible AOT bundles (embedded weights, `const_args == 0`), and persistent XLA compilation caching.
+- **Qwix & Export**: Data-free analytical weight and dynamic activation quantization (`W8_INT8`, `W4_NF4`, `W4_INT4`, `W8A8_INT8`, `W8A8_FP8`) requiring zero training or calibration data, sensitive-layer exclusions (`QuantRecipe.birefnet_safe`), packed 4-bit/8-bit `QArray` HBM compression (`estimate_model_bytes`), MAE/IoU quality evaluation, multi-platform StableHLO serialization (`cpu`, `cuda`, `tpu`), stateless StableHLO + Orbax TensorStore serving bundles (`--format orbax`), raw `PJRT_Client_DeserializeAndLoad`-compatible AOT bundles (`const_args == 0`), and persistent XLA compilation caching.
 
 ## Package Layout
 
@@ -23,7 +23,7 @@ High-resolution dichotomous image segmentation (**BiRefNet v1**) implemented nat
 | `birefnet_jax.data` | `SegmentationDirectorySource` (`epath`), deterministic `JointSegmentationTransform`, and `build_segmentation_dataset` |
 | `birefnet_jax.training` | Typed configs & YAML loader, pure EMA, `DataParallelMesh`, Orbax v1 `TrainingCheckpointer`, donated `birefnet_train_step`, and `train_birefnet` |
 | `birefnet_jax.inference` | Image preprocessing, two-pass blur-fusion foreground estimation, RGBA cutout, and `BiRefNetPredictor` |
-| `birefnet_jax.quantize` | Qwix PTQ/QAT recipes & quality evaluation, StableHLO export, Orbax serving bundles, raw PJRT bundle export, compilation cache, benchmarking, and XProf tracing |
+| `birefnet_jax.quantize` | Data-free Qwix recipes (`W8_INT8`, `W4_NF4`, `W4_INT4`, `W8A8_INT8`, `W8A8_FP8`), memory auditing, StableHLO/Orbax/PJRT export, compilation cache, benchmarking, and XProf tracing |
 | `birefnet_jax.cli` | `birefnet-jax` CLI entry point (`segment`, `train`, `quantize`, `export`) |
 
 ## Supported Pretrained Models
@@ -72,25 +72,24 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 ```bash
 uv run birefnet-jax --help
 
-# Segment an image or directory into RGBA cutouts (and optional grayscale alpha masks)
+# Segment an image with high-resolution BiRefNet_HR (Swin-Large, 2048x2048) using data-free 4-bit NF4 weights on 6 GB VRAM
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax segment \
-    photo.jpg -o cutout.png --model BiRefNet_lite --precision float16 --refine-foreground
+    photo.jpg -o cutout.png --model BiRefNet_HR --precision float16 --quantize w4_nf4 --refine-foreground
 
 # Launch training from a YAML configuration with CLI overrides and XProf tracing
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax train \
     --config train.yaml --pretrained weights/birefnet_lite.safetensors --steps 1000 \
     --grad-accum-steps 4 --trace-dir runs/birefnet/trace
 
-# Quantize with I/O layer protection, real-image calibration, quality evaluation, and benchmarking
+# Apply data-free analytical quantization with sensitive-layer protection, memory report, and benchmarking
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax quantize \
-    --model BiRefNet_lite --recipe w8a8_int8 --height 512 --width 512 \
-    --exclude-io --calibration-dir dataset/im --calibration-samples 16 \
-    --eval-quality --benchmark
+    --model BiRefNet --recipe w8_int8 --precision float16 --height 1024 --width 1024 \
+    --exclude-io --eval-quality --benchmark
 
-# Export a stateless StableHLO + Orbax TensorStore serving bundle
+# Export a quantized stateless StableHLO + Orbax TensorStore serving bundle
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
     --model BiRefNet_lite --format orbax -o artifacts/birefnet_serving \
-    --height 512 --width 512 --platforms cpu,cuda,tpu
+    --precision float16 --quantize w4_nf4 --height 1024 --width 1024 --platforms cpu,cuda,tpu
 
 # Export a standalone raw PJRT AOT bundle (embedded weights, const_args == 0)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
@@ -105,14 +104,16 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
 from PIL import Image
 
 from birefnet_jax.inference import BiRefNetPredictor, PredictorConfig
+from birefnet_jax.quantize import QuantScheme
 from birefnet_jax.types import Precision
 
 config = PredictorConfig(
-    input_size=(1024, 1024),
+    input_size=(2048, 2048),
     precision=Precision.FLOAT16,
+    quantize=QuantScheme.W4_NF4,
     refine_foreground=True,
 )
-predictor = BiRefNetPredictor.from_pretrained("BiRefNet_lite", config=config)
+predictor = BiRefNetPredictor.from_pretrained("BiRefNet_HR", config=config)
 
 rgba = predictor.predict_rgba("photo.jpg")
 Image.fromarray(rgba, mode="RGBA").save("cutout.png")
@@ -160,7 +161,7 @@ train_cfg = BiRefNetTrainConfig(
 result = train_birefnet(train_cfg, trace_dir="runs/birefnet/trace")
 ```
 
-### Qwix Quantization with Sensitive-Layer Exclusions & Orbax Serving Export
+### Data-Free Analytical Quantization & Orbax Serving Export
 
 ```python
 import jax
@@ -168,6 +169,7 @@ import jax
 from birefnet_jax.quantize import (
     QuantRecipe,
     QuantScheme,
+    estimate_model_bytes,
     evaluate_quantization_quality,
     export_orbax_serving_bundle,
     load_orbax_serving_bundle,
@@ -177,16 +179,22 @@ from birefnet_jax.types import Precision
 from birefnet_jax.weights import load_pretrained
 
 model = load_pretrained("BiRefNet_lite", precision=Precision.FLOAT16)
-sample = jax.random.normal(jax.random.key(0), (1, 1024, 1024, 3), dtype=Precision.FLOAT16.to_dtype())
+recipe = QuantRecipe.birefnet_safe(scheme=QuantScheme.W8_INT8)
+q_model = quantize_model(model, recipe)
 
-recipe = QuantRecipe.birefnet_safe(scheme=QuantScheme.W8A8_INT8)
-q_model = quantize_model(model, recipe, sample, calibration_inputs=[sample])
-report = evaluate_quantization_quality(model, q_model, [sample])
+base_mem = estimate_model_bytes(model)
+q_mem = estimate_model_bytes(q_model)
+print(f"Weights: {base_mem.packed_mib:.1f} MiB -> {q_mem.packed_mib:.1f} MiB")
+
+probe = jax.random.normal(
+    jax.random.key(0), (1, 1024, 1024, 3), dtype=Precision.FLOAT16.to_dtype()
+)
+report = evaluate_quantization_quality(model, q_model, [probe])
 print(f"MAE={report.mae:.5f}, IoU={report.mask_iou:.4f}")
 
-# Export stateless StableHLO graph + Orbax TensorStore weights
+# Export stateless StableHLO graph + quantized Orbax TensorStore weights
 meta = export_orbax_serving_bundle(
-    model,
+    q_model,
     "artifacts/birefnet_lite_serving",
     height=1024,
     width=1024,

@@ -234,6 +234,27 @@ def evaluate_birefnet(
         ValueError: If ``eval_batches`` yields zero samples.
     """
     eval_mod = ema_model(model, use_ema_state) if use_ema_state is not None else model
+    eval_graphdef, eval_state = nnx.split(eval_mod)
+
+    @jax.jit
+    def _eval_probs_step(st: nnx.State, batch_images: jax.Array) -> jax.Array:
+        explicit_mesh = _explicit_mesh_for(batch_images)
+        if explicit_mesh is not None:
+            out_sharding = jax.typeof(batch_images).sharding
+
+            def _forward(args: tuple[nnx.State, jax.Array]) -> jax.Array:
+                cur_state, imgs = args
+                mod = nnx.merge(eval_graphdef, cur_state)
+                out = mod(imgs, train=False)
+                return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
+
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                return _run_auto_axes(_forward, (st, batch_images), out_sharding=out_sharding)
+
+        mod = nnx.merge(eval_graphdef, st)
+        out = mod(batch_images, train=False)
+        return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
+
     per_sample: list[SegmentationMetrics] = []
 
     for batch_idx, raw_batch in enumerate(eval_batches):
@@ -244,7 +265,7 @@ def evaluate_birefnet(
             images = batch["image"]
         else:
             images = jnp.asarray(raw_batch["image"])
-        probs = np.asarray(evaluate_birefnet_step(eval_mod, images))
+        probs = np.asarray(_eval_probs_step(eval_state, images))
         gt_masks = np.asarray(raw_batch["mask"])
 
         per_sample.extend(evaluate_mask_pair(probs[i], gt_masks[i]) for i in range(probs.shape[0]))

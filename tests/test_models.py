@@ -8,6 +8,9 @@ import numpy as np
 import pytest
 from flax import nnx
 
+import birefnet_jax.backbones._pvt_v2 as pvt_mod
+import birefnet_jax.backbones._swin as swin_mod
+import birefnet_jax.models._birefnet as birefnet_mod
 from birefnet_jax.backbones import PVTv2Config, SwinConfig
 from birefnet_jax.models import (
     ASPP,
@@ -27,6 +30,7 @@ from birefnet_jax.models import (
     birefnet_pvt_b2_config,
     birefnet_swin_l_config,
     birefnet_swin_t_config,
+    fold_eval_batch_norms,
 )
 from birefnet_jax.types import Precision
 
@@ -327,3 +331,70 @@ def test_birefnet_config_validation() -> None:
         BiRefNetConfig(ms_supervision=False, out_ref=True)
     with pytest.raises(ValueError, match="cxt_num"):
         BiRefNetConfig(cxt_num=4)
+
+
+def test_fold_eval_batch_norms_and_chunked_highres_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Rectangular 96x160 input exercises window padding, strip padding, and non-square tiling.
+    x = jax.random.normal(jax.random.key(71), (2, 96, 160, 3), dtype=jnp.float32)
+
+    swin_model = BiRefNet(_tiny_birefnet_config(use_pvt=False), rngs=nnx.Rngs(72))
+    ref_swin = np.asarray(swin_model(x, train=False).preds[-1])
+
+    folded_model = fold_eval_batch_norms(swin_model, inplace=False)
+    # Source model keeps BatchNorms; folded model clears them and matches forward identically.
+    assert swin_model.decoder.decoder_block1.bn_in is not None
+    assert folded_model.decoder.decoder_block1.bn_in is None
+    assert len(jax.tree.leaves(nnx.state(folded_model))) < len(
+        jax.tree.leaves(nnx.state(swin_model))
+    )
+    np.testing.assert_allclose(
+        np.asarray(folded_model(x, train=False).preds[-1]),
+        ref_swin,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # Force 2 KiB memory caps so Swin WindowAttention (including non-divisible window padding),
+    # SwinMlp, PVTv2 SR-Attention, and ipt_blk1 strip tiling all split into multi-chunk
+    # jax.lax.map loops, and verify exact forward and reverse-mode gradient parity.
+    grad_swin_base = BiRefNet(
+        _tiny_birefnet_config(use_pvt=False, dec_att=DecoderAttentionType.NONE),
+        rngs=nnx.Rngs(74),
+    )
+
+    def _loss(m: BiRefNet) -> jax.Array:
+        return jnp.mean(m(x, train=True).preds[-1] ** 2)
+
+    train_clone_ref = nnx.clone(grad_swin_base)
+    train_clone_chk = nnx.clone(grad_swin_base)
+    ref_loss, ref_grads = nnx.value_and_grad(_loss)(train_clone_ref)
+
+    pvt_model = BiRefNet(
+        _tiny_birefnet_config(use_pvt=True, dec_att=DecoderAttentionType.ASPP),
+        rngs=nnx.Rngs(73),
+    )
+    ref_pvt = np.asarray(pvt_model(x, train=False).preds[-1])
+
+    monkeypatch.setattr(swin_mod, "_MAX_WINDOW_ATTN_BYTES", 2048)
+    monkeypatch.setattr(swin_mod, "_MAX_MLP_HIDDEN_BYTES", 2048)
+    monkeypatch.setattr(pvt_mod, "_MAX_SR_ATTN_BYTES", 2048)
+    monkeypatch.setattr(birefnet_mod, "_MAX_IPT_STRIP_BYTES", 2048)
+
+    np.testing.assert_allclose(
+        np.asarray(swin_model(x, train=False).preds[-1]),
+        ref_swin,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(pvt_model(x, train=False).preds[-1]),
+        ref_pvt,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    chunk_loss, chunk_grads = nnx.value_and_grad(_loss)(train_clone_chk)
+    np.testing.assert_allclose(float(chunk_loss), float(ref_loss), atol=1e-5, rtol=1e-5)
+    for g_ref, g_chk in zip(jax.tree.leaves(ref_grads), jax.tree.leaves(chunk_grads), strict=True):
+        np.testing.assert_allclose(np.asarray(g_chk), np.asarray(g_ref), atol=1e-5, rtol=1e-5)

@@ -17,6 +17,9 @@ from birefnet_jax.backbones._swin import DropPath
 from birefnet_jax.types import Precision
 
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
+# Cap PVTv2 spatial-reduction attention FP32 softmax matrix per query chunk to 64 MiB so
+# 2048x2048 Stage-0 (262,144 queries x 4,096 keys = 4.0 GiB) runs in <=64 MiB (J-DOCUMENTED-MAGIC).
+_MAX_SR_ATTN_BYTES: int = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,8 +261,40 @@ class _SpatialReductionAttention(nnx.Module):
 
         kv = jnp.transpose(kv, (2, 0, 3, 1, 4))  # (2, B, H, M, Dh)
         k, v = kv[0], kv[1]
+        m = k.shape[2]
+        q_scaled = q * jnp.asarray(self.scale, dtype=q.dtype)
 
-        attn = jnp.einsum("bhid,bhjd->bhij", q * jnp.asarray(self.scale, dtype=q.dtype), k)
+        attn_bytes = b * self.num_heads * n * m * 4
+        can_chunk = (not train) or (self.attn_drop.rate == 0.0)
+        if can_chunk and attn_bytes > _MAX_SR_ATTN_BYTES:
+            bytes_per_q = max(1, b * self.num_heads * m * 4)
+            raw_chunk = max(1, min(n, _MAX_SR_ATTN_BYTES // bytes_per_q))
+            chunk_q = max(64, (raw_chunk // 64) * 64) if raw_chunk >= 64 else raw_chunk
+            if chunk_q < n:
+                num_chunks = (n + chunk_q - 1) // chunk_q
+                padded_n = num_chunks * chunk_q
+                q_pad = (
+                    jnp.pad(q_scaled, ((0, 0), (0, 0), (0, padded_n - n), (0, 0)))
+                    if padded_n > n
+                    else q_scaled
+                )
+                q_chunks = jnp.transpose(
+                    q_pad.reshape(b, self.num_heads, num_chunks, chunk_q, head_dim),
+                    (2, 0, 1, 3, 4),
+                )
+
+                def _query_chunk(qc: jax.Array) -> jax.Array:
+                    attn_c = jnp.einsum("bhid,bhjd->bhij", qc, k)
+                    attn_c = jax.nn.softmax(attn_c.astype(jnp.float32), axis=-1).astype(q.dtype)
+                    return jnp.einsum("bhij,bhjd->bhid", attn_c, v)
+
+                step_fn = jax.checkpoint(_query_chunk) if train else _query_chunk
+                out_chunks = jax.lax.map(step_fn, q_chunks)
+                out = jnp.transpose(out_chunks, (1, 0, 3, 2, 4)).reshape(b, padded_n, c)[:, :n, :]
+                out = self.proj(out)
+                return self.proj_drop(out, deterministic=not train)
+
+        attn = jnp.einsum("bhid,bhjd->bhij", q_scaled, k)
         attn = jax.nn.softmax(attn.astype(jnp.float32), axis=-1).astype(q.dtype)
         attn = self.attn_drop(attn, deterministic=not train)
 

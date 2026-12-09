@@ -1,8 +1,9 @@
-"""Example: High-resolution foreground cutout with BiRefNet-JAX and blur-fusion refinement.
+"""Example: High-resolution foreground cutout with BiRefNet-JAX and data-free quantization.
 
 Usage:
     XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python examples/infer_cutout.py \
-        --input photo.jpg --output cutout.png --model BiRefNet_lite
+        --input photo.jpg --output cutout.png --model BiRefNet_HR \
+        --height 2048 --width 2048 --precision float16 --quantize w4_nf4
 """
 
 import argparse
@@ -11,6 +12,7 @@ from pathlib import Path
 from PIL import Image
 
 from birefnet_jax.inference import BiRefNetPredictor, PredictorConfig
+from birefnet_jax.quantize import QuantScheme
 from birefnet_jax.types import Precision
 
 
@@ -24,9 +26,15 @@ def main() -> None:
     parser.add_argument("--width", default=1024, type=int, help="Model input width.")
     parser.add_argument(
         "--precision",
-        default="float32",
+        default="float16",
         choices=("float32", "float16", "bfloat16"),
-        help="Inference precision.",
+        help="Inference compute precision.",
+    )
+    parser.add_argument(
+        "--quantize",
+        default=None,
+        choices=tuple(s.value for s in QuantScheme),
+        help="Optional data-free weight quantization scheme (e.g. w8_int8, w4_nf4).",
     )
     parser.add_argument(
         "--no-refine",
@@ -38,6 +46,7 @@ def main() -> None:
     config = PredictorConfig(
         input_size=(args.height, args.width),
         precision=Precision(args.precision),
+        quantize=args.quantize,
         refine_foreground=not args.no_refine,
     )
     predictor = BiRefNetPredictor.from_pretrained(args.model, config=config)

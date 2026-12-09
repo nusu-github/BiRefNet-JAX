@@ -21,11 +21,13 @@ from birefnet_jax.quantize._profile import (
     trace_to,
 )
 from birefnet_jax.quantize._recipes import (
+    ModelMemoryReport,
     QuantExecution,
     QuantizationEvalReport,
     QuantRecipe,
     QuantScheme,
     UnsupportedQuantizationError,
+    estimate_model_bytes,
     evaluate_quantization_quality,
     qat_model,
     quantize_model,
@@ -33,6 +35,7 @@ from birefnet_jax.quantize._recipes import (
 
 __all__ = [
     "BenchmarkResult",
+    "ModelMemoryReport",
     "OrbaxServingMetadata",
     "PjrtBundleMetadata",
     "QuantExecution",
@@ -42,6 +45,7 @@ __all__ = [
     "UnsupportedQuantizationError",
     "benchmark_model",
     "enable_compilation_cache",
+    "estimate_model_bytes",
     "evaluate_quantization_quality",
     "export_orbax_serving_bundle",
     "export_pjrt_bundle",

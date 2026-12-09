@@ -29,6 +29,7 @@ from birefnet_jax.models import (
     MultiScaleInputMode,
     SqueezeBlockType,
 )
+from birefnet_jax.quantize import QuantScheme
 from birefnet_jax.types import Precision
 
 
@@ -155,3 +156,21 @@ def test_birefnet_predictor_single_rgba_and_varying_size_batch(tmp_path: Path) -
 
     with pytest.raises(ValueError, match="Unknown pretrained model"):
         BiRefNetPredictor.from_pretrained("NonExistentModel")
+
+    # Data-free quantized predictor (W4_NF4 in FP16) produces valid bounded masks matching FP shape.
+    q_cfg = PredictorConfig(
+        input_size=(64, 64),
+        precision=Precision.FLOAT16,
+        quantize=QuantScheme.W4_NF4,
+        refine_foreground=False,
+        enable_cache=False,
+    )
+    q_pred = BiRefNetPredictor(_make_tiny_birefnet(Precision.FLOAT16), config=q_cfg)
+    q_mask = q_pred.predict_mask(img_a)
+    assert q_mask.shape == (40, 56)
+    assert q_mask.dtype == np.float32
+    assert bool(np.all(np.isfinite(q_mask)))
+    assert 0.0 <= float(q_mask.min()) <= float(q_mask.max()) <= 1.0
+
+    with pytest.raises(ValueError, match="not a valid QuantScheme"):
+        PredictorConfig(quantize="invalid_scheme")

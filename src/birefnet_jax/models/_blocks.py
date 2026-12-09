@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from birefnet_jax.models._aspp import ASPP, ASPPDeformable
+from birefnet_jax.models._aspp import ASPP, ASPPDeformable, conv_bn_forward
 
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
 
@@ -121,16 +121,11 @@ class BasicDecBlk(nnx.Module):
         )
 
     def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
-        x = self.conv_in(x)
-        if self.bn_in is not None:
-            x = self.bn_in(x, use_running_average=not train)
+        x = conv_bn_forward(self.conv_in, self.bn_in, x, train=train)
         x = nnx.relu(x)
         if self.dec_att is not None:
             x = self.dec_att(x, train=train)
-        x = self.conv_out(x)
-        if self.bn_out is not None:
-            x = self.bn_out(x, use_running_average=not train)
-        return x
+        return conv_bn_forward(self.conv_out, self.bn_out, x, train=train)
 
 
 class ResBlk(nnx.Module):
@@ -227,15 +222,11 @@ class ResBlk(nnx.Module):
 
     def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
         shortcut = self.conv_resi(x)
-        h = self.conv_in(x)
-        if self.bn_in is not None:
-            h = self.bn_in(h, use_running_average=not train)
+        h = conv_bn_forward(self.conv_in, self.bn_in, x, train=train)
         h = nnx.relu(h)
         if self.dec_att is not None:
             h = self.dec_att(h, train=train)
-        h = self.conv_out(h)
-        if self.bn_out is not None:
-            h = self.bn_out(h, use_running_average=not train)
+        h = conv_bn_forward(self.conv_out, self.bn_out, h, train=train)
         return h + shortcut
 
 

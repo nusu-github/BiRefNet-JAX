@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,7 +14,9 @@ import jax.export
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint.experimental.v1 as ocp_v1
+import qwix
 from flax import nnx
+from qwix._src.providers import boxed_param
 
 from birefnet_jax.models import BiRefNet, BiRefNetOutput
 
@@ -167,11 +169,86 @@ def _freeze_leaf_to_host(leaf: Any) -> Any:
     return leaf
 
 
+def _pack_subbyte_array_for_storage(arr: jax.Array) -> Any:
+    """Pack 4-bit ``int4``/``uint4`` arrays into ``uint8`` bytes for TensorStore persistence."""
+    dtype_name = jnp.dtype(arr.dtype).name
+    if dtype_name not in {"int4", "uint4"}:
+        return arr
+    host_u8 = np.asarray(arr).astype(np.uint8) & np.uint8(0x0F)
+    flat = host_u8.reshape(-1)
+    if flat.size % 2 != 0:
+        flat = np.concatenate([flat, np.zeros((1,), dtype=np.uint8)])
+    packed = (flat[0::2] | (flat[1::2] << np.uint8(4))).astype(np.uint8)
+    return jnp.asarray(packed)
+
+
+def _unpack_subbyte_array_from_storage(
+    packed: jax.Array,
+    target_shape: tuple[int, ...],
+    target_dtype: jnp.dtype,
+) -> jax.Array:
+    """Unpack a ``uint8`` byte-packed buffer back into a 4-bit ``int4``/``uint4`` JAX array."""
+    low = jnp.bitwise_and(packed, jnp.uint8(0x0F))
+    high = jnp.right_shift(packed, jnp.uint8(4))
+    interleaved = jnp.stack([low, high], axis=-1).reshape(-1)
+    total = int(np.prod(target_shape))
+    nibbles = interleaved[:total]
+    if jnp.dtype(target_dtype).name == "int4":
+        signed = jnp.where(
+            nibbles >= jnp.uint8(8),
+            nibbles.astype(jnp.int8) - jnp.int8(16),
+            nibbles.astype(jnp.int8),
+        )
+        return signed.astype(target_dtype).reshape(target_shape)
+    return nibbles.astype(target_dtype).reshape(target_shape)
+
+
 def _stringify_tree_keys(node: Any) -> Any:
-    """Convert nested dictionary keys (e.g., ``nnx.List`` integer indices) to strings."""
+    """Convert nested dictionary keys to strings and pack 4-bit arrays into ``uint8`` bytes."""
+    if isinstance(node, boxed_param.WithAux):
+        return {"array": _stringify_tree_keys(node.array)}
+    if isinstance(node, qwix.QArray):
+        q_dict: dict[str, Any] = {
+            "qvalue": _pack_subbyte_array_for_storage(node.qvalue),
+            "scale": node.scale,
+        }
+        if node.zero_point is not None:
+            q_dict["zero_point"] = _pack_subbyte_array_for_storage(node.zero_point)
+        return q_dict
+    if isinstance(node, jax.Array):
+        return _pack_subbyte_array_for_storage(node)
     if isinstance(node, dict):
         return {str(k): _stringify_tree_keys(v) for k, v in node.items()}
     return node
+
+
+def _restore_leaf_array(template_arr: Any, pure_val: Any) -> Any:
+    """Restore a template array or ``WithAux``/``QArray`` from its pure serving leaf."""
+    if isinstance(template_arr, boxed_param.WithAux) and isinstance(pure_val, Mapping):
+        inner = pure_val.get("array", pure_val)
+        with_aux_ctor: Any = boxed_param.WithAux
+        return with_aux_ctor(_restore_leaf_array(template_arr.array, inner), template_arr.how)
+    if isinstance(template_arr, qwix.QArray) and isinstance(pure_val, Mapping):
+        qvalue = _restore_leaf_array(template_arr.qvalue, pure_val["qvalue"])
+        scale = _restore_leaf_array(template_arr.scale, pure_val["scale"])
+        zp = (
+            _restore_leaf_array(template_arr.zero_point, pure_val["zero_point"])
+            if template_arr.zero_point is not None and "zero_point" in pure_val
+            else None
+        )
+        return replace(template_arr, qvalue=qvalue, scale=scale, zero_point=zp)
+    if (
+        isinstance(template_arr, jax.Array)
+        and isinstance(pure_val, jax.Array)
+        and jnp.dtype(template_arr.dtype).name in {"int4", "uint4"}
+        and jnp.dtype(pure_val.dtype) == jnp.uint8
+    ):
+        return _unpack_subbyte_array_from_storage(
+            pure_val,
+            template_arr.shape,
+            template_arr.dtype,
+        )
+    return pure_val
 
 
 def extract_serving_state(model: nnx.Module) -> nnx.State:
@@ -179,24 +256,32 @@ def extract_serving_state(model: nnx.Module) -> nnx.State:
 
     The returned :class:`nnx.State` matches the exact input PyTree expected by a stateless
     :class:`jax.export.Exported` graph created by :func:`export_orbax_serving_bundle`, enabling
-    zero-re-export weight swapping or interpolation across compatible checkpoints.
+    zero-re-export weight swapping or interpolation across compatible checkpoints (including
+    data-free 4-bit and 8-bit quantized ``QArray`` models).
     """
     _, weights_state, _ = nnx.split(model, nnx.Not(nnx.RngState), nnx.RngState)
     return nnx.State(_stringify_tree_keys(nnx.to_pure_dict(weights_state)))
 
 
 def _rebuild_nnx_state_from_pure(template: nnx.State, pure_state: nnx.State) -> nnx.State:
-    """Populate a template ``nnx.State`` (with ``Variable`` wrappers) from string-keyed leaves."""
+    """Populate a template ``nnx.State`` (with ``Variable``/``QArray`` wrappers) from pure dicts."""
     pure_dict = nnx.to_pure_dict(pure_state)
     rebuilt_flat: list[tuple[tuple[Any, ...], Any]] = []
     for path, val in nnx.to_flat_state(template):
         cursor: Any = pure_dict
         for key in path:
-            cursor = cursor[str(key)]
+            s_key = str(key)
+            if isinstance(cursor, Mapping) and s_key in cursor:
+                cursor = cursor[s_key]
+            else:
+                break
         if isinstance(val, nnx.Variable):
-            rebuilt_flat.append((path, val.replace(value=cursor)))
+            inner_template = val.get_value()
+            rebuilt_flat.append(
+                (path, val.replace(value=_restore_leaf_array(inner_template, cursor)))
+            )
         else:
-            rebuilt_flat.append((path, cursor))
+            rebuilt_flat.append((path, _restore_leaf_array(val, cursor)))
     return nnx.from_flat_state(rebuilt_flat)
 
 

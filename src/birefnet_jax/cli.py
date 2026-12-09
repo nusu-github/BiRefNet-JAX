@@ -5,8 +5,10 @@ import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import jax
+import jax.numpy as jnp
 from flax import nnx
 from PIL import Image
 
@@ -16,14 +18,15 @@ from birefnet_jax.inference import (
     PredictorConfig,
     apply_alpha_cutout,
     load_image_rgb,
-    preprocess_image,
 )
 from birefnet_jax.models import BiRefNet
+from birefnet_jax.models._birefnet import prepare_eval_state
 from birefnet_jax.quantize import (
     QuantExecution,
     QuantRecipe,
     QuantScheme,
     benchmark_model,
+    estimate_model_bytes,
     evaluate_quantization_quality,
     export_orbax_serving_bundle,
     export_pjrt_bundle,
@@ -72,11 +75,43 @@ def _parse_size(raw: str) -> tuple[int, int]:
     return (h, w)
 
 
+def _active_default_device() -> Any:
+    probe = jnp.empty((0,), dtype=jnp.float32)
+    devs = probe.devices()
+    return next(iter(devs)) if devs else jax.devices()[0]
+
+
+def _build_cli_quant_recipe(
+    scheme_raw: str | None,
+    *,
+    execution: QuantExecution = QuantExecution.AUTO,
+    group_size: int | None = None,
+    exclude_io: bool = True,
+) -> QuantRecipe | None:
+    if scheme_raw is None:
+        return None
+    scheme = QuantScheme(scheme_raw)
+    if exclude_io:
+        return QuantRecipe.birefnet_safe(
+            scheme=scheme,
+            execution=execution,
+            group_size=group_size,
+        )
+    return QuantRecipe(
+        scheme=scheme,
+        execution=execution,
+        group_size=group_size,
+        act_scale_method=None if scheme.is_weight_only else "absmax",
+    )
+
+
 def _load_model(
     model_name: str,
     *,
     weights: str | None,
     precision: Precision,
+    quantize: QuantRecipe | None = None,
+    eval_mode: bool = False,
 ) -> BiRefNet:
     if model_name not in PRETRAINED_MODELS:
         known = ", ".join(_MODEL_CHOICES)
@@ -84,7 +119,12 @@ def _load_model(
         raise ValueError(msg)
 
     if weights is None:
-        return load_pretrained(model_name, precision=precision)
+        return load_pretrained(
+            model_name,
+            precision=precision,
+            quantize=quantize,
+            eval_mode=eval_mode,
+        )
 
     weights_path = Path(weights)
     if not weights_path.is_file():
@@ -92,16 +132,31 @@ def _load_model(
         raise FileNotFoundError(msg)
 
     spec = PRETRAINED_MODELS[model_name]
-    model = BiRefNet(replace(spec.config, precision=precision), rngs=nnx.Rngs(0))
-    if weights_path.suffix.lower() == ".safetensors":
-        raw_dict = load_safetensors_state_dict(weights_path)
-        if any(k.startswith(("bb.", "decoder.", "squeeze_module.")) for k in raw_dict):
-            load_birefnet_weights(model, raw_dict, strict=True)
+    target_device = _active_default_device()
+    cpu_device = jax.devices("cpu")[0]
+
+    with jax.default_device(cpu_device):
+        model = BiRefNet(replace(spec.config, precision=precision), rngs=nnx.Rngs(0))
+        if weights_path.suffix.lower() == ".safetensors":
+            raw_dict = load_safetensors_state_dict(weights_path)
+            if any(k.startswith(("bb.", "decoder.", "squeeze_module.")) for k in raw_dict):
+                load_birefnet_weights(model, raw_dict, strict=True)
+            else:
+                load_nnx_safetensors(model, weights_path)
+            del raw_dict
         else:
-            load_nnx_safetensors(model, weights_path)
-    else:
-        raw_dict = load_pytorch_state_dict(weights_path)
-        load_birefnet_weights(model, raw_dict, strict=True)
+            raw_dict = load_pytorch_state_dict(weights_path)
+            load_birefnet_weights(model, raw_dict, strict=True)
+            del raw_dict
+
+        if quantize is not None:
+            model = quantize_model(model, quantize, inplace=True)
+        elif eval_mode:
+            prepare_eval_state(model, fold_bn=True, inplace=True)
+
+    if target_device != cpu_device:
+        graphdef, cpu_state = nnx.split(model)
+        model = nnx.merge(graphdef, jax.device_put(cpu_state, target_device))
     return model
 
 
@@ -127,7 +182,18 @@ def _cmd_segment(args: argparse.Namespace) -> int:
     input_path = Path(args.input)
     output_path = Path(args.output)
     precision = Precision(args.precision)
-    model = _load_model(args.model, weights=args.weights, precision=precision)
+    quant_recipe = _build_cli_quant_recipe(
+        getattr(args, "quantize", None),
+        group_size=getattr(args, "group_size", None),
+        exclude_io=True,
+    )
+    model = _load_model(
+        args.model,
+        weights=args.weights,
+        precision=precision,
+        quantize=quant_recipe,
+        eval_mode=True,
+    )
 
     input_size = (
         args.size if args.size is not None else PRETRAINED_MODELS[args.model].default_resolution
@@ -135,10 +201,11 @@ def _cmd_segment(args: argparse.Namespace) -> int:
     config = PredictorConfig(
         input_size=input_size,
         precision=precision,
+        quantize=quant_recipe,
         refine_foreground=args.refine_foreground,
         enable_cache=not args.no_cache,
     )
-    predictor = BiRefNetPredictor(model, config=config)
+    predictor = BiRefNetPredictor(model, config=config, _prepared_inplace=True)
     images = _collect_input_images(input_path)
 
     save_mask = bool(args.save_mask)
@@ -204,61 +271,70 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
     precision = Precision(args.precision)
     dtype = precision.to_dtype()
     model = _load_model(args.model, weights=args.weights, precision=precision)
-    scheme = QuantScheme(args.recipe)
+    base_mem = estimate_model_bytes(model)
+
     execution = QuantExecution(args.execution)
-    recipe = (
-        QuantRecipe.birefnet_safe(scheme=scheme, execution=execution)
-        if args.exclude_io
-        else QuantRecipe(
-            scheme=scheme,
-            execution=execution,
-            act_calibration_method=None if scheme is QuantScheme.W8_INT8 else "absmax",
-        )
+    recipe = _build_cli_quant_recipe(
+        args.recipe,
+        execution=execution,
+        group_size=args.group_size,
+        exclude_io=bool(args.exclude_io),
+    )
+    assert recipe is not None
+
+    q_model = quantize_model(model, recipe)
+    q_mem = estimate_model_bytes(q_model)
+    ratio = (
+        float(base_mem.packed_bytes) / float(q_mem.packed_bytes) if q_mem.packed_bytes > 0 else 1.0
+    )
+    io_note = ", exclude_io=True" if args.exclude_io else ""
+    grp_note = (
+        f", group_size={recipe.effective_group_size}"
+        if recipe.effective_group_size is not None
+        else ""
+    )
+    print(
+        f"Quantized {args.model} (data-free) with recipe={recipe.scheme.value} "
+        f"({recipe.execution.value}{io_note}{grp_note}): "
+        f"memory {base_mem.packed_mib:.2f} MiB -> {q_mem.packed_mib:.2f} MiB ({ratio:.2f}x)."
     )
 
-    if args.calibration_dir is not None:
-        cal_paths = _collect_input_images(Path(args.calibration_dir))[: args.calibration_samples]
-        cal_inputs: list[jax.Array] = [
-            preprocess_image(load_image_rgb(p), (args.height, args.width), dtype=dtype)
-            for p in cal_paths
-        ]
-        sample = cal_inputs[0]
-    else:
+    if args.eval_quality or args.benchmark:
         sample = jax.random.normal(
             jax.random.key(0),
             (1, args.height, args.width, 3),
             dtype=dtype,
         )
-        cal_inputs = [sample]
-
-    q_model = quantize_model(model, recipe, sample, calibration_inputs=cal_inputs)
-    io_note = ", exclude_io=True" if args.exclude_io else ""
-    print(
-        f"Quantized {args.model} with recipe={recipe.scheme.value} ({recipe.execution.value}"
-        f"{io_note}, calibration_samples={len(cal_inputs)})."
-    )
-
-    if args.eval_quality or args.calibration_dir is not None:
-        report = evaluate_quantization_quality(model, q_model, cal_inputs)
-        print(
-            f"Quality ({report.num_samples} sample(s)): "
-            f"MAE={report.mae:.6f}, max_abs_diff={report.max_abs_diff:.6f}, "
-            f"mask_IoU={report.mask_iou:.6f}"
-        )
-
-    if args.benchmark:
-        base_res = benchmark_model(model, sample, warmup=args.warmup, runs=args.runs)
-        q_res = benchmark_model(q_model, sample, warmup=args.warmup, runs=args.runs)
-        print(
-            f"Baseline:  mean={base_res.mean_ms:.2f} ms ({base_res.throughput_fps:.2f} FPS)\n"
-            f"Quantized: mean={q_res.mean_ms:.2f} ms ({q_res.throughput_fps:.2f} FPS)"
-        )
+        if args.eval_quality:
+            report = evaluate_quantization_quality(model, q_model, [sample])
+            print(
+                f"Quality ({report.num_samples} synthetic probe(s)): "
+                f"MAE={report.mae:.6f}, max_abs_diff={report.max_abs_diff:.6f}, "
+                f"mask_IoU={report.mask_iou:.6f}"
+            )
+        if args.benchmark:
+            base_res = benchmark_model(model, sample, warmup=args.warmup, runs=args.runs)
+            q_res = benchmark_model(q_model, sample, warmup=args.warmup, runs=args.runs)
+            print(
+                f"Baseline:  mean={base_res.mean_ms:.2f} ms ({base_res.throughput_fps:.2f} FPS)\n"
+                f"Quantized: mean={q_res.mean_ms:.2f} ms ({q_res.throughput_fps:.2f} FPS)"
+            )
     return 0
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
     precision = Precision(args.precision)
-    model = _load_model(args.model, weights=args.weights, precision=precision)
+    quant_recipe = _build_cli_quant_recipe(
+        getattr(args, "quantize", None),
+        group_size=getattr(args, "group_size", None),
+        exclude_io=bool(getattr(args, "exclude_io", True)),
+    )
+    model = _load_model(
+        args.model,
+        weights=args.weights,
+        precision=precision,
+        quantize=quant_recipe,
+    )
     dtype = precision.to_dtype()
 
     if args.format == "stablehlo":
@@ -340,6 +416,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compute precision.",
     )
     seg.add_argument(
+        "--quantize",
+        default=None,
+        choices=_RECIPE_CHOICES,
+        help="Optional data-free analytical quantization scheme (e.g. w8_int8, w4_nf4, w4_int4).",
+    )
+    seg.add_argument(
+        "--group-size",
+        default=None,
+        type=_parse_positive_int,
+        help="Optional subchannel weight group size for --quantize (defaults to 64 for 4-bit).",
+    )
+    seg.add_argument(
         "--refine-foreground",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -391,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     # quantize
     qtz = subparsers.add_parser(
         "quantize",
-        help="Apply Qwix quantization, calibration, quality evaluation, and optional benchmark.",
+        help="Apply data-free analytical Qwix quantization, memory audit, and optional benchmark.",
     )
     qtz.add_argument(
         "--model",
@@ -402,9 +490,9 @@ def build_parser() -> argparse.ArgumentParser:
     qtz.add_argument("--weights", default=None, type=str, help="Optional local weights path.")
     qtz.add_argument(
         "--recipe",
-        default=QuantScheme.W8A8_INT8.value,
+        default=QuantScheme.W8_INT8.value,
         choices=_RECIPE_CHOICES,
-        help="Quantization scheme.",
+        help="Data-free quantization scheme.",
     )
     qtz.add_argument(
         "--execution",
@@ -412,35 +500,30 @@ def build_parser() -> argparse.ArgumentParser:
         choices=_EXECUTION_CHOICES,
         help="Quantized execution mode.",
     )
-    qtz.add_argument("--height", default=1024, type=_parse_positive_int, help="Calibration height.")
-    qtz.add_argument("--width", default=1024, type=_parse_positive_int, help="Calibration width.")
+    qtz.add_argument(
+        "--group-size",
+        default=None,
+        type=_parse_positive_int,
+        help="Optional subchannel contracting group size (defaults to 64 for 4-bit schemes).",
+    )
+    qtz.add_argument("--height", default=1024, type=_parse_positive_int, help="Probe/bench height.")
+    qtz.add_argument("--width", default=1024, type=_parse_positive_int, help="Probe/bench width.")
     qtz.add_argument(
         "--precision",
-        default=Precision.FLOAT32.value,
+        default=Precision.FLOAT16.value,
         choices=_PRECISION_CHOICES,
         help="Base compute precision.",
     )
     qtz.add_argument(
-        "--calibration-dir",
-        default=None,
-        type=str,
-        help="Directory (or single file) of representative images for PTQ activation calibration.",
-    )
-    qtz.add_argument(
-        "--calibration-samples",
-        default=16,
-        type=_parse_positive_int,
-        help="Maximum number of images to load from --calibration-dir.",
-    )
-    qtz.add_argument(
         "--exclude-io",
-        action="store_true",
-        help="Keep sensitive input patch embedding and final prediction head in full precision.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep sensitive input stem, deformable offsets, and final head in float precision.",
     )
     qtz.add_argument(
         "--eval-quality",
         action="store_true",
-        help="Evaluate quantized vs full-precision MAE, max diff, and mask IoU.",
+        help="Evaluate quantized vs full-precision MAE, max diff, and mask IoU on a probe.",
     )
     qtz.add_argument("--benchmark", action="store_true", help="Benchmark baseline vs quantized.")
     qtz.add_argument("--warmup", default=3, type=_parse_positive_int, help="Benchmark warmup runs.")
@@ -481,6 +564,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=Precision.FLOAT32.value,
         choices=_PRECISION_CHOICES,
         help="Export compute precision.",
+    )
+    exp.add_argument(
+        "--quantize",
+        default=None,
+        choices=_RECIPE_CHOICES,
+        help="Optional data-free analytical quantization scheme applied prior to export.",
+    )
+    exp.add_argument(
+        "--group-size",
+        default=None,
+        type=_parse_positive_int,
+        help="Optional subchannel group size when --quantize is specified.",
+    )
+    exp.add_argument(
+        "--exclude-io",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep sensitive I/O and offset heads in floating point when --quantize is used.",
     )
     exp.add_argument(
         "--platforms",

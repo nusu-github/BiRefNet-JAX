@@ -17,6 +17,11 @@ from flax import nnx
 from birefnet_jax.types import Precision
 
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
+# Cap per-chunk Swin window attention workspace (FP32 logits + QKV) and MLP hidden buffer to
+# 64 MiB so 2048x2048 Stage-0 (1,849 windows of 144 tokens, 262,144 MLP tokens) drops from
+# ~1.2 GiB to ~64 MiB on 6 GB GPUs while keeping >=18k tokens/GEMM saturated (J-DOCUMENTED-MAGIC).
+_MAX_WINDOW_ATTN_BYTES: int = 64 * 1024 * 1024
+_MAX_MLP_HIDDEN_BYTES: int = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,23 +181,6 @@ class DropPath(nnx.Module):
         return jnp.where(mask, x / jnp.asarray(keep_prob, dtype=x.dtype), jnp.zeros_like(x))
 
 
-def _window_partition(x: jax.Array, window_size: int) -> jax.Array:
-    """Partition ``(B, H, W, C)`` into ``(B * nW, window_size, window_size, C)``."""
-    b, h, w, c = x.shape
-    x = x.reshape(b, h // window_size, window_size, w // window_size, window_size, c)
-    return jnp.transpose(x, (0, 1, 3, 2, 4, 5)).reshape(-1, window_size, window_size, c)
-
-
-def _window_reverse(windows: jax.Array, window_size: int, h: int, w: int) -> jax.Array:
-    """Reverse :func:`_window_partition` back to ``(B, H, W, C)``."""
-    c = windows.shape[-1]
-    n_h = h // window_size
-    n_w = w // window_size
-    b = windows.shape[0] // (n_h * n_w)
-    x = windows.reshape(b, n_h, n_w, window_size, window_size, c)
-    return jnp.transpose(x, (0, 1, 3, 2, 4, 5)).reshape(b, h, w, c)
-
-
 @lru_cache(maxsize=16)
 def _relative_position_index_np(wh: int, ww: int) -> np.ndarray:
     """Compute pairwise relative position indices of shape ``(Wh*Ww, Wh*Ww)``."""
@@ -206,6 +194,156 @@ def _relative_position_index_np(wh: int, ww: int) -> np.ndarray:
     rel_coords[:, :, 1] += ww - 1
     rel_coords[:, :, 0] *= 2 * ww - 1
     return rel_coords.sum(axis=-1).astype(np.int32)
+
+
+@lru_cache(maxsize=64)
+def _window_gather_indices_np(
+    h: int,
+    w: int,
+    window_size: int,
+    shift_size: int,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Precompute fused ``(pad + roll + window_partition)`` and reverse gather tables.
+
+    Eliminates intermediate ``jnp.pad``, two-axis ``jnp.roll`` concatenations, and
+    6D window transposes in favor of a single static gather before and after attention.
+
+    Returns:
+        Tuple ``(fwd_idx, fwd_valid, rev_idx)`` where:
+        - ``fwd_idx``: ``int32`` indices of shape ``(Hp * Wp,)`` into flattened ``(H * W,)``.
+        - ``fwd_valid``: ``bool`` validity mask of shape ``(Hp * Wp,)`` when padding is active,
+          or ``None`` when ``H`` and ``W`` are exact multiples of ``window_size``.
+        - ``rev_idx``: ``int32`` indices of shape ``(H * W,)`` mapping flattened window outputs
+          ``(Hp * Wp,)`` directly back to unrolled, unpadded ``(H * W,)``.
+    """
+    pad_b = (window_size - h % window_size) % window_size
+    pad_r = (window_size - w % window_size) % window_size
+    hp, wp = h + pad_b, w + pad_r
+    nh, nw = hp // window_size, wp // window_size
+
+    wh_i, ww_i, wy, wx = np.meshgrid(
+        np.arange(nh, dtype=np.int32),
+        np.arange(nw, dtype=np.int32),
+        np.arange(window_size, dtype=np.int32),
+        np.arange(window_size, dtype=np.int32),
+        indexing="ij",
+    )
+    sy = wh_i * window_size + wy
+    sx = ww_i * window_size + wx
+    oy = (sy + shift_size) % hp if shift_size > 0 else sy
+    ox = (sx + shift_size) % wp if shift_size > 0 else sx
+
+    if pad_b > 0 or pad_r > 0:
+        valid = (oy < h) & (ox < w)
+        fwd_idx = np.where(valid, oy * w + ox, 0).reshape(-1).astype(np.int32)
+        fwd_valid: np.ndarray | None = valid.reshape(-1)
+    else:
+        fwd_idx = (oy * w + ox).reshape(-1).astype(np.int32)
+        fwd_valid = None
+
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.int32), np.arange(w, dtype=np.int32), indexing="ij")
+    ry = (yy - shift_size) % hp if shift_size > 0 else yy
+    rx = (xx - shift_size) % wp if shift_size > 0 else xx
+    rev_idx = (
+        (
+            ((ry // window_size) * nw + (rx // window_size)) * (window_size * window_size)
+            + (ry % window_size) * window_size
+            + (rx % window_size)
+        )
+        .reshape(-1)
+        .astype(np.int32)
+    )
+    return fwd_idx, fwd_valid, rev_idx
+
+
+def _gather_to_windows(
+    x: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> jax.Array:
+    """Gather ``(B, H*W, C)`` tokens into ``(B, Hp*Wp, C)`` windows with scatter-free VJP.
+
+    Because the forward mapping is a bijection on valid spatial positions, its exact VJP is
+    the reverse gather ``ct[:, rev_idx, :]`` — avoiding slow ``atomicAdd`` scatter kernels
+    during FP16/BF16 backpropagation.
+    """
+    return _gather_to_windows_impl(x, fwd_idx, fwd_valid, rev_idx)
+
+
+@jax.custom_vjp
+def _gather_to_windows_impl(
+    x: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> jax.Array:
+    y = x[:, fwd_idx, :]
+    if fwd_valid is not None:
+        y = jnp.where(fwd_valid[None, :, None], y, jnp.asarray(0.0, dtype=y.dtype))
+    return y
+
+
+def _gather_to_windows_fwd(
+    x: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _gather_to_windows_impl(x, fwd_idx, fwd_valid, rev_idx), rev_idx
+
+
+def _gather_to_windows_bwd(
+    rev_idx: jax.Array,
+    ct: jax.Array,
+) -> tuple[jax.Array, None, None, None]:
+    return ct[:, rev_idx, :], None, None, None
+
+
+_gather_to_windows_impl.defvjp(_gather_to_windows_fwd, _gather_to_windows_bwd)
+
+
+def _gather_from_windows(
+    win_flat: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> jax.Array:
+    """Reverse-gather ``(B, Hp*Wp, C)`` windows back to ``(B, H*W, C)`` with scatter-free VJP."""
+    return _gather_from_windows_impl(win_flat, fwd_idx, fwd_valid, rev_idx)
+
+
+@jax.custom_vjp
+def _gather_from_windows_impl(
+    win_flat: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> jax.Array:
+    return win_flat[:, rev_idx, :]
+
+
+def _gather_from_windows_fwd(
+    win_flat: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array | None,
+    rev_idx: jax.Array,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array | None]]:
+    return win_flat[:, rev_idx, :], (fwd_idx, fwd_valid)
+
+
+def _gather_from_windows_bwd(
+    res: tuple[jax.Array, jax.Array | None],
+    ct: jax.Array,
+) -> tuple[jax.Array, None, None, None]:
+    fwd_idx, fwd_valid = res
+    dwin = ct[:, fwd_idx, :]
+    if fwd_valid is not None:
+        dwin = jnp.where(fwd_valid[None, :, None], dwin, jnp.asarray(0.0, dtype=dwin.dtype))
+    return dwin, None, None, None
+
+
+_gather_from_windows_impl.defvjp(_gather_from_windows_fwd, _gather_from_windows_bwd)
 
 
 @lru_cache(maxsize=64)
@@ -252,17 +390,52 @@ class _SwinMlp(nnx.Module):
         rngs: nnx.Rngs,
     ) -> None:
         out_dim = out_features if out_features is not None else in_features
+        self.hidden_features = hidden_features
+        self.out_features = out_dim
         self.fc1 = nnx.Linear(in_features, hidden_features, dtype=dtype, rngs=rngs)
         self.fc2 = nnx.Linear(hidden_features, out_dim, dtype=dtype, rngs=rngs)
         self.drop = nnx.Dropout(rate=drop, rngs=rngs)
 
-    def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
+    def _forward_unbatched(self, x: jax.Array, *, train: bool) -> jax.Array:
         x = self.fc1(x)
         x = jax.nn.gelu(x, approximate=False)
         x = self.drop(x, deterministic=not train)
         x = self.fc2(x)
         x = self.drop(x, deterministic=not train)
         return x
+
+    def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
+        b, num_tokens, c = x.shape
+        total_tokens = b * num_tokens
+        itemsize = jnp.dtype(x.dtype).itemsize
+        hidden_bytes = total_tokens * self.hidden_features * itemsize
+
+        if hidden_bytes <= _MAX_MLP_HIDDEN_BYTES or (train and self.drop.rate > 0.0):
+            return self._forward_unbatched(x, train=train)
+
+        bytes_per_token = max(1, self.hidden_features * itemsize)
+        raw_chunk = max(1, min(total_tokens, _MAX_MLP_HIDDEN_BYTES // bytes_per_token))
+        chunk_tok = max(256, (raw_chunk // 256) * 256) if raw_chunk >= 256 else raw_chunk
+        if chunk_tok >= total_tokens:
+            return self._forward_unbatched(x, train=train)
+
+        num_chunks = (total_tokens + chunk_tok - 1) // chunk_tok
+        padded_tokens = num_chunks * chunk_tok
+        x_flat = x.reshape(total_tokens, c)
+        if padded_tokens > total_tokens:
+            x_flat = jnp.pad(x_flat, ((0, padded_tokens - total_tokens), (0, 0)))
+        x_chunks = x_flat.reshape(num_chunks, chunk_tok, c)
+
+        def _run_chunk(chunk: jax.Array) -> jax.Array:
+            h = self.fc1(chunk)
+            h = jax.nn.gelu(h, approximate=False)
+            return self.fc2(h)
+
+        step_fn = jax.checkpoint(_run_chunk) if train else _run_chunk
+        out_chunks = jax.lax.map(step_fn, x_chunks)
+        return out_chunks.reshape(padded_tokens, self.out_features)[:total_tokens].reshape(
+            b, num_tokens, self.out_features
+        )
 
 
 class _WindowAttention(nnx.Module):
@@ -298,6 +471,13 @@ class _WindowAttention(nnx.Module):
         self.proj = nnx.Linear(dim, dim, use_bias=True, dtype=dtype, rngs=rngs)
         self.proj_drop = nnx.Dropout(rate=proj_drop, rngs=rngs)
 
+    def _compute_rel_bias(self, n: int, target_dtype: jnp.dtype) -> jax.Array:
+        rel_idx = jnp.asarray(_relative_position_index_np(*self.window_size))
+        rel_bias = self.relative_position_bias_table[...][rel_idx.reshape(-1)].reshape(
+            n, n, self.num_heads
+        )
+        return jnp.transpose(rel_bias, (2, 0, 1))[None, :, :, :].astype(target_dtype)
+
     def __call__(
         self,
         x: jax.Array,
@@ -315,6 +495,68 @@ class _WindowAttention(nnx.Module):
         """
         b_win, n, c = x.shape
         head_dim = c // self.num_heads
+        itemsize = jnp.dtype(x.dtype).itemsize
+        # Account for FP32 softmax logits + QKV projection buffer per window.
+        bytes_per_win = max(1, self.num_heads * n * n * 4 + 3 * n * c * itemsize)
+        can_chunk = (not train) or (self.attn_drop.rate == 0.0 and self.proj_drop.rate == 0.0)
+
+        if can_chunk and b_win * bytes_per_win > _MAX_WINDOW_ATTN_BYTES:
+            raw_chunk = max(1, min(b_win, _MAX_WINDOW_ATTN_BYTES // bytes_per_win))
+            chunk_win = max(16, (raw_chunk // 16) * 16) if raw_chunk >= 16 else raw_chunk
+            if chunk_win < b_win:
+                num_chunks = (b_win + chunk_win - 1) // chunk_win
+                padded_win = num_chunks * chunk_win
+                x_pad = (
+                    jnp.pad(x, ((0, padded_win - b_win), (0, 0), (0, 0)))
+                    if padded_win > b_win
+                    else x
+                )
+                x_chunks = x_pad.reshape(num_chunks, chunk_win, n, c)
+                rel_bias = self._compute_rel_bias(n, x.dtype)
+                scale_val = jnp.asarray(self.scale, dtype=x.dtype)
+
+                if mask is None:
+
+                    def _unmasked_chunk(xc: jax.Array) -> jax.Array:
+                        qkv_c = self.qkv(xc).reshape(chunk_win, n, 3, self.num_heads, head_dim)
+                        qkv_c = jnp.transpose(qkv_c, (2, 0, 3, 1, 4))
+                        q_c, k_c, v_c = qkv_c[0], qkv_c[1], qkv_c[2]
+                        attn_c = jnp.einsum("bhid,bhjd->bhij", q_c * scale_val, k_c) + rel_bias
+                        attn_c = jax.nn.softmax(attn_c.astype(jnp.float32), axis=-1).astype(
+                            q_c.dtype
+                        )
+                        out_c = jnp.einsum("bhij,bhjd->bhid", attn_c, v_c)
+                        out_c = jnp.transpose(out_c, (0, 2, 1, 3)).reshape(chunk_win, n, c)
+                        return self.proj(out_c)
+
+                    step_unmasked = jax.checkpoint(_unmasked_chunk) if train else _unmasked_chunk
+                    out_all = jax.lax.map(step_unmasked, x_chunks)
+                else:
+                    nw = mask.shape[0]
+                    mask_idx = (jnp.arange(padded_win, dtype=jnp.int32) % nw).reshape(
+                        num_chunks, chunk_win
+                    )
+                    neg_val = jnp.asarray(jnp.finfo(x.dtype).min, dtype=x.dtype)
+
+                    def _masked_chunk(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+                        xc, m_idx = pair
+                        qkv_c = self.qkv(xc).reshape(chunk_win, n, 3, self.num_heads, head_dim)
+                        qkv_c = jnp.transpose(qkv_c, (2, 0, 3, 1, 4))
+                        q_c, k_c, v_c = qkv_c[0], qkv_c[1], qkv_c[2]
+                        attn_c = jnp.einsum("bhid,bhjd->bhij", q_c * scale_val, k_c) + rel_bias
+                        m_c = mask[m_idx]
+                        attn_c = jnp.where(m_c[:, None, :, :], attn_c, neg_val)
+                        attn_c = jax.nn.softmax(attn_c.astype(jnp.float32), axis=-1).astype(
+                            q_c.dtype
+                        )
+                        out_c = jnp.einsum("bhij,bhjd->bhid", attn_c, v_c)
+                        out_c = jnp.transpose(out_c, (0, 2, 1, 3)).reshape(chunk_win, n, c)
+                        return self.proj(out_c)
+
+                    step_masked = jax.checkpoint(_masked_chunk) if train else _masked_chunk
+                    out_all = jax.lax.map(step_masked, (x_chunks, mask_idx))
+
+                return out_all.reshape(padded_win, n, c)[:b_win]
 
         qkv = self.qkv(x).reshape(b_win, n, 3, self.num_heads, head_dim)
         qkv = jnp.transpose(qkv, (2, 0, 3, 1, 4))  # (3, B_, H, N, Dh)
@@ -322,13 +564,7 @@ class _WindowAttention(nnx.Module):
 
         q = q * jnp.asarray(self.scale, dtype=q.dtype)
         attn = jnp.einsum("bhid,bhjd->bhij", q, k)
-
-        rel_idx = jnp.asarray(_relative_position_index_np(*self.window_size))
-        rel_bias = self.relative_position_bias_table[...][rel_idx.reshape(-1)].reshape(
-            n, n, self.num_heads
-        )
-        rel_bias = jnp.transpose(rel_bias, (2, 0, 1))[None, :, :, :].astype(attn.dtype)
-        attn = attn + rel_bias
+        attn = attn + self._compute_rel_bias(n, attn.dtype)
 
         if mask is not None:
             nw = mask.shape[0]
@@ -412,37 +648,26 @@ class _SwinTransformerBlock(nnx.Module):
         """Apply Swin Transformer block to flattened tokens ``(B, H * W, C)``."""
         b, _, c = x.shape
         shortcut = x
-        x = self.norm1(x).reshape(b, h, w, c)
+        x_norm = self.norm1(x)
 
         pad_r = (self.window_size - w % self.window_size) % self.window_size
         pad_b = (self.window_size - h % self.window_size) % self.window_size
-        if pad_r > 0 or pad_b > 0:
-            x = jnp.pad(x, ((0, 0), (0, pad_b), (0, pad_r), (0, 0)))
         hp, wp = h + pad_b, w + pad_r
 
-        if self.shift_size > 0:
-            shifted_x = jnp.roll(x, shift=(-self.shift_size, -self.shift_size), axis=(1, 2))
-            mask = attn_mask
-        else:
-            shifted_x = x
-            mask = None
+        fwd_idx_np, fwd_valid_np, rev_idx_np = _window_gather_indices_np(
+            h, w, self.window_size, self.shift_size
+        )
+        fwd_idx = jnp.asarray(fwd_idx_np)
+        fwd_valid = jnp.asarray(fwd_valid_np) if fwd_valid_np is not None else None
+        rev_idx = jnp.asarray(rev_idx_np)
 
-        x_windows = _window_partition(shifted_x, self.window_size)
-        x_windows = x_windows.reshape(-1, self.window_size * self.window_size, c)
+        x_win = _gather_to_windows(x_norm, fwd_idx, fwd_valid, rev_idx)
+        x_windows = x_win.reshape(-1, self.window_size * self.window_size, c)
 
+        mask = attn_mask if self.shift_size > 0 else None
         attn_windows = self.attn(x_windows, mask=mask, train=train)
-        attn_windows = attn_windows.reshape(-1, self.window_size, self.window_size, c)
-        shifted_x = _window_reverse(attn_windows, self.window_size, hp, wp)
+        x = _gather_from_windows(attn_windows.reshape(b, hp * wp, c), fwd_idx, fwd_valid, rev_idx)
 
-        if self.shift_size > 0:
-            x = jnp.roll(shifted_x, shift=(self.shift_size, self.shift_size), axis=(1, 2))
-        else:
-            x = shifted_x
-
-        if pad_r > 0 or pad_b > 0:
-            x = x[:, :h, :w, :]
-
-        x = x.reshape(b, h * w, c)
         x = shortcut + self.drop_path(x, deterministic=not train)
         x = x + self.drop_path(self.mlp(self.norm2(x), train=train), deterministic=not train)
         return x

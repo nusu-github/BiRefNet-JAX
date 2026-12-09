@@ -16,6 +16,7 @@ from birefnet_jax.models._birefnet import (
     birefnet_pvt_b2_config,
     birefnet_swin_l_config,
     birefnet_swin_t_config,
+    fold_eval_batch_norms,
 )
 from birefnet_jax.models._blocks import (
     BasicDecBlk,
@@ -50,4 +51,5 @@ __all__ = [
     "birefnet_pvt_b2_config",
     "birefnet_swin_l_config",
     "birefnet_swin_t_config",
+    "fold_eval_batch_norms",
 ]

@@ -22,7 +22,7 @@ from birefnet_jax.models import (
     MultiScaleInputMode,
     SqueezeBlockType,
 )
-from birefnet_jax.quantize import load_exported, load_orbax_serving_bundle
+from birefnet_jax.quantize import QuantRecipe, load_exported, load_orbax_serving_bundle
 from birefnet_jax.types import Precision
 
 
@@ -40,7 +40,13 @@ class _FakeTrainConfig:
 
 
 def _make_tiny_birefnet(precision: Precision = Precision.FLOAT32) -> BiRefNet:
-    swin = SwinConfig(embed_dim=8, depths=(1, 1, 1, 1), num_heads=(1, 1, 2, 2), window_size=4)
+    swin = SwinConfig(
+        embed_dim=16,
+        depths=(1, 1, 1, 1),
+        num_heads=(2, 2, 4, 4),
+        window_size=4,
+        precision=precision,
+    )
     cfg = BiRefNetConfig(
         backbone=BackboneName.SWIN_V1_T,
         backbone_config=swin,
@@ -60,38 +66,56 @@ def test_parser_subcommands_and_size_validation() -> None:
     parser = cli.build_parser()
 
     seg_args = parser.parse_args(
-        ["segment", "in.png", "-o", "out.png", "--size", "512x256", "--no-refine-foreground"]
+        [
+            "segment",
+            "in.png",
+            "-o",
+            "out.png",
+            "--size",
+            "512x256",
+            "--quantize",
+            "w4_nf4",
+            "--group-size",
+            "32",
+            "--no-refine-foreground",
+        ]
     )
     assert seg_args.command == "segment"
     assert seg_args.size == (512, 256)
+    assert seg_args.quantize == "w4_nf4"
+    assert seg_args.group_size == 32
     assert seg_args.refine_foreground is False
 
     sq_args = parser.parse_args(["segment", "in.png", "-o", "out.png", "--size", "512"])
     assert sq_args.size == (512, 512)
+    assert sq_args.quantize is None
 
     with pytest.raises(SystemExit):
         parser.parse_args(["segment", "in.png", "-o", "out.png", "--size", "0x512"])
 
-    # export defaults include TPU and accept --format orbax
-    exp_args = parser.parse_args(["export", "--format", "orbax", "-o", "bundle_dir"])
+    # export defaults include TPU and accept --format orbax + --quantize
+    exp_args = parser.parse_args(
+        ["export", "--format", "orbax", "-o", "bundle_dir", "--quantize", "w8_int8"]
+    )
     assert exp_args.format == "orbax"
     assert exp_args.platforms == "cpu,cuda,tpu"
+    assert exp_args.quantize == "w8_int8"
 
-    # quantize calibration and exclusion flags
+    # data-free quantize flags (no calibration dataset flags)
     qtz_args = parser.parse_args(
         [
             "quantize",
+            "--recipe",
+            "w4_nf4",
+            "--group-size",
+            "64",
             "--exclude-io",
-            "--calibration-dir",
-            "cal_imgs",
-            "--calibration-samples",
-            "8",
             "--eval-quality",
         ]
     )
+    assert qtz_args.recipe == "w4_nf4"
+    assert qtz_args.group_size == 64
     assert qtz_args.exclude_io is True
-    assert qtz_args.calibration_dir == "cal_imgs"
-    assert qtz_args.calibration_samples == 8
     assert qtz_args.eval_quality is True
 
     # train override flags
@@ -129,20 +153,25 @@ def test_cli_segment_quantize_export_and_train(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    tiny_model = _make_tiny_birefnet()
-
     def _fake_load_model(
         model_name: str,
         *,
         weights: str | None,
         precision: Precision,
+        quantize: QuantRecipe | None = None,
+        eval_mode: bool = False,
     ) -> BiRefNet:
-        del model_name, weights, precision
-        return tiny_model
+        del model_name, weights, eval_mode
+        from birefnet_jax.quantize import quantize_model
+
+        m = _make_tiny_birefnet(precision)
+        if quantize is not None:
+            return quantize_model(m, quantize, inplace=True)
+        return m
 
     monkeypatch.setattr(cli, "_load_model", _fake_load_model)
 
-    # 1. segment single image -> RGBA cutout
+    # 1. segment single image with data-free --quantize w4_nf4 -> RGBA cutout
     in_img = tmp_path / "photo.png"
     rng = np.random.default_rng(1)
     Image.fromarray(rng.integers(0, 256, size=(24, 36, 3), dtype=np.uint8), mode="RGB").save(in_img)
@@ -155,7 +184,13 @@ def test_cli_segment_quantize_export_and_train(
             "-o",
             str(out_rgba),
             "--size",
-            "32x32",
+            "64x64",
+            "--precision",
+            "float16",
+            "--quantize",
+            "w4_nf4",
+            "--group-size",
+            "16",
             "--no-cache",
         ]
     )
@@ -182,7 +217,7 @@ def test_cli_segment_quantize_export_and_train(
             "-o",
             str(out_dir),
             "--size",
-            "32",
+            "64",
             "--save-mask",
             "--save-rgba",
             "--no-refine-foreground",
@@ -198,22 +233,20 @@ def test_cli_segment_quantize_export_and_train(
         assert m_im.mode == "L"
         assert m_im.size == (28, 20)
 
-    # 3. quantize subcommand with --exclude-io, real --calibration-dir, quality eval & benchmark
+    # 3. data-free quantize subcommand with memory compression report, quality eval & benchmark
     capsys.readouterr()
     rc = cli.main(
         [
             "quantize",
             "--recipe",
-            "w8a8_fp8",
+            "w4_nf4",
+            "--group-size",
+            "16",
             "--height",
-            "32",
+            "64",
             "--width",
-            "32",
+            "64",
             "--exclude-io",
-            "--calibration-dir",
-            str(in_dir),
-            "--calibration-samples",
-            "2",
             "--eval-quality",
             "--benchmark",
             "--warmup",
@@ -224,12 +257,13 @@ def test_cli_segment_quantize_export_and_train(
     )
     assert rc == 0
     q_stdout = capsys.readouterr().out
+    assert "(data-free)" in q_stdout
     assert "exclude_io=True" in q_stdout
-    assert "calibration_samples=2" in q_stdout
+    assert "MiB ->" in q_stdout
     assert "MAE=" in q_stdout
     assert "mask_IoU=" in q_stdout
 
-    # 4. export stablehlo, orbax, and pjrt subcommands
+    # 4. export stablehlo, quantized orbax, and pjrt subcommands
     stablehlo_out = tmp_path / "exported.stablehlo"
     rc = cli.main(
         [
@@ -239,9 +273,9 @@ def test_cli_segment_quantize_export_and_train(
             "-o",
             str(stablehlo_out),
             "--height",
-            "32",
+            "64",
             "--width",
-            "32",
+            "64",
         ]
     )
     assert rc == 0
@@ -257,9 +291,11 @@ def test_cli_segment_quantize_export_and_train(
             "-o",
             str(orbax_dir),
             "--height",
-            "32",
+            "64",
             "--width",
-            "32",
+            "64",
+            "--quantize",
+            "w8_int8",
         ]
     )
     assert rc == 0
@@ -277,9 +313,9 @@ def test_cli_segment_quantize_export_and_train(
             "-o",
             str(pjrt_dir),
             "--height",
-            "32",
+            "64",
             "--width",
-            "32",
+            "64",
         ]
     )
     assert rc == 0

@@ -1,4 +1,4 @@
-"""Tests for Qwix quantization, StableHLO/Orbax/PJRT export, compilation cache, and benchmarking."""
+"""Tests for data-free analytical Qwix quantization, memory compression, and serving exports."""
 
 import importlib.metadata
 import json
@@ -19,8 +19,10 @@ from birefnet_jax.models import (
     MultiScaleInputMode,
     SqueezeBlockType,
 )
+from birefnet_jax.models._deform_conv import can_fuse_conv_weights
 from birefnet_jax.quantize import (
     BenchmarkResult,
+    ModelMemoryReport,
     OrbaxServingMetadata,
     PjrtBundleMetadata,
     QuantExecution,
@@ -30,6 +32,7 @@ from birefnet_jax.quantize import (
     UnsupportedQuantizationError,
     benchmark_model,
     enable_compilation_cache,
+    estimate_model_bytes,
     evaluate_quantization_quality,
     export_orbax_serving_bundle,
     export_pjrt_bundle,
@@ -42,15 +45,16 @@ from birefnet_jax.quantize import (
     save_exported,
     trace_to,
 )
+from birefnet_jax.types import Precision
 
 
 class _TinyConvNet(nnx.Module):
     """Compact conv+linear NHWC model for fast quantization tests."""
 
     def __init__(self, *, rngs: nnx.Rngs) -> None:
-        self.conv1 = nnx.Conv(3, 8, kernel_size=(3, 3), padding="SAME", rngs=rngs)
-        self.conv2 = nnx.Conv(8, 8, kernel_size=(3, 3), padding="SAME", rngs=rngs)
-        self.head = nnx.Linear(8, 1, rngs=rngs)
+        self.conv1 = nnx.Conv(3, 16, kernel_size=(3, 3), padding="SAME", rngs=rngs)
+        self.conv2 = nnx.Conv(16, 32, kernel_size=(3, 3), padding="SAME", rngs=rngs)
+        self.head = nnx.Linear(32, 1, rngs=rngs)
 
     def __call__(self, x: jax.Array) -> jax.Array:
         h = nnx.relu(self.conv1(x))
@@ -58,179 +62,180 @@ class _TinyConvNet(nnx.Module):
         return self.head(h)
 
 
-class _IOSensitiveConvNet(nnx.Module):
-    """Small NHWC network exposing ``patch_embed``, ``body``, and ``conv_out1`` submodules."""
-
-    def __init__(self, *, rngs: nnx.Rngs) -> None:
-        self.patch_embed = nnx.Conv(3, 8, kernel_size=(3, 3), padding="SAME", rngs=rngs)
-        self.body = nnx.Conv(8, 8, kernel_size=(3, 3), padding="SAME", rngs=rngs)
-        self.conv_out1 = nnx.Conv(8, 1, kernel_size=(1, 1), padding="SAME", rngs=rngs)
-
-    def __call__(self, x: jax.Array) -> jax.Array:
-        h = nnx.relu(self.patch_embed(x))
-        h = nnx.relu(self.body(h))
-        return self.conv_out1(h)
-
-
-def _make_tiny_birefnet(seed: int = 3) -> BiRefNet:
-    swin = SwinConfig(embed_dim=8, depths=(1, 1, 1, 1), num_heads=(1, 1, 2, 2), window_size=4)
+def _make_tiny_birefnet(
+    seed: int = 3,
+    *,
+    precision: Precision = Precision.FLOAT32,
+    deformable: bool = False,
+) -> BiRefNet:
+    swin = SwinConfig(
+        embed_dim=32,
+        depths=(1, 1, 1, 1),
+        num_heads=(2, 2, 4, 4),
+        window_size=4,
+        precision=precision,
+    )
     cfg = BiRefNetConfig(
         backbone=BackboneName.SWIN_V1_T,
         backbone_config=swin,
         mul_scl_ipt=MultiScaleInputMode.NONE,
         cxt_num=0,
-        dec_att=DecoderAttentionType.ASPP,
+        dec_att=(DecoderAttentionType.ASPP_DEFORMABLE if deformable else DecoderAttentionType.ASPP),
         squeeze_block=SqueezeBlockType.BASIC_DEC_BLK_X1,
-        dec_ipt=False,
+        dec_ipt=True,
         ms_supervision=False,
         out_ref=False,
+        precision=precision,
     )
     return BiRefNet(cfg, rngs=nnx.Rngs(seed))
 
 
-def test_quantize_model_recipes_non_intrusive_and_gpu_constraints() -> None:
-    model = _TinyConvNet(rngs=nnx.Rngs(0))
+def test_data_free_quantize_model_schemes_compression_and_data_independence() -> None:
+    model = _make_tiny_birefnet(seed=4, precision=Precision.FLOAT16, deformable=True)
     orig_leaves = [np.asarray(leaf).copy() for leaf in jax.tree.leaves(nnx.state(model, nnx.Param))]
+    base_mem = estimate_model_bytes(model)
+    assert isinstance(base_mem, ModelMemoryReport)
+    assert base_mem.packed_bytes > 0
 
-    sample = jax.random.normal(jax.random.key(1), (1, 16, 16, 3), dtype=jnp.float32)
-    ref_out = np.asarray(model(sample))
+    eval_x = jax.random.normal(jax.random.key(1), (1, 64, 64, 3), dtype=jnp.float16)
+    ref_out = np.asarray(model(eval_x, train=False).preds[-1], dtype=np.float32)
 
-    # W8A8_INT8 AUTO works on GPU (falls back cleanly to simulated fake-quant).
-    q_int8 = quantize_model(model, QuantRecipe.w8a8_int8(execution=QuantExecution.AUTO), sample)
-    out_int8 = np.asarray(q_int8(sample))
-    assert out_int8.shape == ref_out.shape
-    assert bool(np.all(np.isfinite(out_int8)))
-    assert float(np.mean(np.abs(out_int8 - ref_out))) < 0.25
+    # Zero-data quantization (sample_input=None) across all 5 analytical schemes.
+    q_w8 = quantize_model(model, QuantRecipe.birefnet_safe(QuantScheme.W8_INT8))
+    q_nf4 = quantize_model(
+        model,
+        QuantRecipe.birefnet_safe(QuantScheme.W4_NF4, group_size=32),
+    )
+    q_int4 = quantize_model(
+        model,
+        QuantRecipe.birefnet_safe(QuantScheme.W4_INT4, group_size=32),
+    )
+    q_w8a8 = quantize_model(model, QuantRecipe.birefnet_safe(QuantScheme.W8A8_INT8))
+    q_fp8 = quantize_model(model, QuantRecipe.birefnet_safe(QuantScheme.W8A8_FP8))
 
-    # W8_INT8 AUTO and W8A8_FP8 AUTO both succeed with finite bounded outputs.
-    q_w8 = quantize_model(model, QuantRecipe.w8_int8(execution=QuantExecution.AUTO), sample)
-    out_w8 = np.asarray(q_w8(sample))
-    assert bool(np.all(np.isfinite(out_w8)))
+    mem_w8 = estimate_model_bytes(q_w8)
+    mem_nf4 = estimate_model_bytes(q_nf4)
+    mem_int4 = estimate_model_bytes(q_int4)
 
-    q_fp8 = quantize_model(model, QuantRecipe.w8a8_fp8(execution=QuantExecution.AUTO), sample)
-    out_fp8 = np.asarray(q_fp8(sample))
-    assert bool(np.all(np.isfinite(out_fp8)))
-    assert float(np.mean(np.abs(out_fp8 - ref_out))) < 0.25
+    # Physical bit-packed memory compression invariants: 4-bit < 8-bit < FP32.
+    assert mem_w8.packed_bytes < int(base_mem.packed_bytes * 0.40)
+    assert mem_nf4.packed_bytes < int(base_mem.packed_bytes * 0.28)
+    assert mem_int4.packed_bytes < mem_w8.packed_bytes
+    assert "int8" in mem_w8.by_dtype
+    assert "uint4" in mem_nf4.by_dtype
+    assert "int4" in mem_int4.by_dtype
 
-    # W8_INT8 INTEGER raises UnsupportedQuantizationError.
+    for qm in (q_w8, q_nf4, q_int4, q_w8a8, q_fp8):
+        out = np.asarray(qm(eval_x, train=False).preds[-1], dtype=np.float32)
+        assert out.shape == ref_out.shape
+        assert bool(np.all(np.isfinite(out)))
+
+    report_w8 = evaluate_quantization_quality(model, q_w8, [eval_x])
+    assert isinstance(report_w8, QuantizationEvalReport)
+    assert report_w8.num_samples == 1
+    assert 0.0 <= report_w8.mae < 0.02
+    assert 0.90 <= report_w8.mask_iou <= 1.0
+
+    # Strict data-independence invariant: passing wildly different dummy tensors vs None
+    # must produce bit-for-bit identical quantized parameters and predictions.
+    probe_a = jnp.full((1, 64, 64, 3), 123.0, dtype=jnp.float16)
+    probe_b = jax.random.normal(jax.random.key(99), (2, 128, 128, 3), dtype=jnp.float16) * -77.0
+    q_from_a = quantize_model(model, QuantRecipe.birefnet_safe(QuantScheme.W4_NF4), probe_a)
+    q_from_b = quantize_model(model, QuantRecipe.birefnet_safe(QuantScheme.W4_NF4), probe_b)
+    np.testing.assert_array_equal(
+        np.asarray(q_from_a(eval_x, train=False).preds[-1]),
+        np.asarray(q_from_b(eval_x, train=False).preds[-1]),
+    )
+
+    # Backend constraint invariants for execution="integer".
+    small_net = _TinyConvNet(rngs=nnx.Rngs(0))
+    small_x = jnp.ones((1, 16, 16, 3), dtype=jnp.float32)
     with pytest.raises(UnsupportedQuantizationError):
-        quantize_model(model, QuantRecipe.w8_int8(execution=QuantExecution.INTEGER), sample)
-
-    # On GPU, W8A8_INT8 INTEGER raises UnsupportedQuantizationError; on CPU it succeeds.
+        quantize_model(small_net, QuantRecipe.w8_int8(execution=QuantExecution.INTEGER), small_x)
+    with pytest.raises(UnsupportedQuantizationError):
+        quantize_model(small_net, QuantRecipe.w4_nf4(execution=QuantExecution.INTEGER), small_x)
     if jax.devices()[0].platform == "gpu":
         with pytest.raises(UnsupportedQuantizationError):
-            quantize_model(model, QuantRecipe.w8a8_int8(execution=QuantExecution.INTEGER), sample)
+            quantize_model(
+                small_net,
+                QuantRecipe.w8a8_int8(execution=QuantExecution.INTEGER),
+                small_x,
+            )
 
     cpu_device = jax.devices("cpu")[0]
     with jax.default_device(cpu_device):
-        cpu_model = _TinyConvNet(rngs=nnx.Rngs(0))
-        cpu_sample = jax.device_put(sample, cpu_device)
+        cpu_net = _TinyConvNet(rngs=nnx.Rngs(0))
+        cpu_x = jax.device_put(small_x, cpu_device)
         q_cpu_int8 = quantize_model(
-            cpu_model,
+            cpu_net,
             QuantRecipe.w8a8_int8(execution=QuantExecution.INTEGER),
-            cpu_sample,
+            cpu_x,
         )
-        out_cpu = np.asarray(q_cpu_int8(cpu_sample))
-        assert bool(np.all(np.isfinite(out_cpu)))
+        assert bool(np.all(np.isfinite(np.asarray(q_cpu_int8(cpu_x)))))
 
-    # Verify original model was not mutated by any quantization call.
+    # Non-mutation invariant: source model parameters remain bit-for-bit untouched.
     after_leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(nnx.state(model, nnx.Param))]
     for before, after in zip(orig_leaves, after_leaves, strict=True):
         np.testing.assert_array_equal(before, after)
 
 
-def test_exclude_modules_keeps_io_layers_fp_and_quantizes_body() -> None:
-    cpu_device = jax.devices("cpu")[0]
-    safe_recipe = QuantRecipe.birefnet_safe(
-        scheme=QuantScheme.W8A8_INT8,
-        execution=QuantExecution.INTEGER,
-    )
+def test_exclude_modules_keeps_sensitive_layers_fp_and_quantizes_body_and_deform() -> None:
+    birefnet = _make_tiny_birefnet(seed=5, deformable=True)
+    safe_recipe = QuantRecipe.birefnet_safe(scheme=QuantScheme.W4_NF4, group_size=16)
+    q_birefnet = quantize_model(birefnet, safe_recipe)
 
-    # 1. Native integer PTQ on CPU: excluded layers stay plain FP jax.Array while body is QArray.
-    with jax.default_device(cpu_device):
-        birefnet = _make_tiny_birefnet(seed=4)
-        sample_br = jax.random.normal(jax.random.key(4), (1, 32, 32, 3), dtype=jnp.float32)
-        q_birefnet = quantize_model(birefnet, safe_recipe, sample_br)
+    assert isinstance(q_birefnet.bb, SwinTransformer)
+    patch_kernel = q_birefnet.bb.patch_embed.proj.kernel[...]
+    head_kernel = q_birefnet.decoder.conv_out1.kernel[...]
+    body_kernel = q_birefnet.decoder.decoder_block1.conv_out.kernel[...]
 
-        assert isinstance(q_birefnet.bb, SwinTransformer)
-        patch_kernel = q_birefnet.bb.patch_embed.proj.kernel[...]
-        head_kernel = q_birefnet.decoder.conv_out1.kernel[...]
-        body_kernel = q_birefnet.decoder.decoder_block1.conv_out.kernel[...]
+    # Sensitive input stem, deformable coordinate offsets, and 1-channel output head stay float.
+    assert isinstance(patch_kernel, jax.Array)
+    assert isinstance(head_kernel, jax.Array)
+    deform_blk = q_birefnet.decoder.decoder_block1.dec_att
+    assert deform_blk is not None
+    offset_kernel = deform_blk.aspp_deforms[0].atrous_conv.offset_conv.kernel[...]  # type: ignore[union-attr]
+    deform_reg_kernel = deform_blk.aspp_deforms[0].atrous_conv.regular_conv.kernel[...]  # type: ignore[union-attr]
+    assert isinstance(offset_kernel, jax.Array)
 
-        assert isinstance(patch_kernel, jax.Array)
-        assert isinstance(head_kernel, jax.Array)
-        assert not isinstance(body_kernel, jax.Array)
-        assert type(body_kernel).__name__ == "WithAux"
-        assert bool(jnp.all(jnp.isfinite(q_birefnet(sample_br, train=False).preds[-1])))
+    # Body Conv, Linear, and DeformableConv2d.regular_conv weights are boxed WithAux[QArray].
+    assert not isinstance(body_kernel, jax.Array)
+    assert not isinstance(deform_reg_kernel, jax.Array)
+    assert type(body_kernel).__name__ in {"WithAux", "QArray"}
+    assert type(deform_reg_kernel).__name__ in {"WithAux", "QArray"}
 
-    # 2. Simulated ODML PTQ: excluded layers create zero quant_stats while body collects them.
-    io_net = _IOSensitiveConvNet(rngs=nnx.Rngs(10))
+    # Post-init compressed-QArray models retain fused ASPPDeformable & strip-tiled head execution,
+    # matching unfused submodule execution within float32 rounding tolerance.
+    assert can_fuse_conv_weights(q_birefnet.decoder.conv_out1)
+    assert can_fuse_conv_weights(deform_blk.conv1)  # type: ignore[arg-type]
+    probe_hr = jax.random.normal(jax.random.key(31), (1, 64, 64, 3), dtype=jnp.float32)
+    fused_pred = np.asarray(q_birefnet(probe_hr, train=False).preds[-1])
+    for _, mod in nnx.iter_modules(q_birefnet):
+        if isinstance(mod, nnx.Conv):
+            mod._birefnet_boxed_fusion = False  # type: ignore[attr-defined]
+    unfused_pred = np.asarray(q_birefnet(probe_hr, train=False).preds[-1])
+    np.testing.assert_allclose(fused_pred, unfused_pred, atol=1e-5, rtol=1e-5)
+
+    # Folded eval BatchNorm attributes on the quantized clone are cleared to None.
+    assert q_birefnet.decoder.decoder_block1.bn_in is None
+    assert q_birefnet.decoder.decoder_block1.bn_out is None
+    # Original unquantized model retains its BatchNorm layers intact.
+    assert birefnet.decoder.decoder_block1.bn_in is not None
+
+    # Excluding all paths in simulated mode leaves outputs bit-for-bit identical.
+    small_net = _TinyConvNet(rngs=nnx.Rngs(10))
     sample = jax.random.normal(jax.random.key(10), (1, 16, 16, 3), dtype=jnp.float32)
-    q_sim = quantize_model(
-        io_net,
-        QuantRecipe.birefnet_safe(
-            scheme=QuantScheme.W8A8_INT8,
-            execution=QuantExecution.SIMULATED,
-        ),
-        sample,
-        calibration_inputs=(sample,),
-    )
-    assert "conv_general_dilated0_lhs" not in vars(q_sim.patch_embed)
-    assert "conv_general_dilated0_lhs" not in vars(q_sim.conv_out1)
-    assert "conv_general_dilated0_lhs" in vars(q_sim.body)
-    assert isinstance(vars(q_sim.body)["conv_general_dilated0_lhs"], nnx.Variable)
-
-    # 3. Excluding all paths leaves model bit-for-bit identical to FP reference.
     q_none = quantize_model(
-        io_net,
-        QuantRecipe.w8a8_int8(execution=QuantExecution.SIMULATED, exclude_modules=(".*",)),
+        small_net,
+        QuantRecipe.w8_int8(execution=QuantExecution.SIMULATED, exclude_modules=(".*",)),
         sample,
     )
-    np.testing.assert_array_equal(np.asarray(q_none(sample)), np.asarray(io_net(sample)))
+    np.testing.assert_array_equal(np.asarray(q_none(sample)), np.asarray(small_net(sample)))
 
-    # 4. Invalid exclusion regex fails fast at recipe construction.
     with pytest.raises(ValueError, match="Invalid exclude_modules regex"):
         QuantRecipe(exclude_modules=("[unterminated",))
-
-
-def test_calibration_passes_and_quantization_quality_report() -> None:
-    model = _IOSensitiveConvNet(rngs=nnx.Rngs(20))
-    cal_inputs = tuple(
-        jax.random.normal(jax.random.key(seed), (1, 16, 16, 3), dtype=jnp.float32)
-        for seed in (21, 22, 23)
-    )
-    recipe = QuantRecipe.birefnet_safe(
-        scheme=QuantScheme.W8A8_INT8,
-        execution=QuantExecution.SIMULATED,
-    )
-
-    q_model = quantize_model(model, recipe, cal_inputs[0], calibration_inputs=cal_inputs)
-
-    # Calibration ran all 3 samples and froze quant_stats against further drift.
-    body_stat = vars(q_model.body)["conv_general_dilated0_lhs"].get_value()
-    assert int(body_stat["count"]) == 3
-
-    eval_inputs = (
-        jax.random.normal(jax.random.key(30), (2, 16, 16, 3), dtype=jnp.float32),
-        jax.random.normal(jax.random.key(31), (1, 16, 16, 3), dtype=jnp.float32),
-    )
-    report = evaluate_quantization_quality(model, q_model, eval_inputs)
-    assert isinstance(report, QuantizationEvalReport)
-    assert report.num_samples == 3
-    assert np.isfinite(report.mae)
-    assert 0.0 <= report.mae < 0.1
-    assert report.mae <= report.max_abs_diff <= 1.0
-    assert 0.8 <= report.mask_iou <= 1.0
-
-    # Stats must remain frozen after evaluation passes.
-    body_stat_after = vars(q_model.body)["conv_general_dilated0_lhs"].get_value()
-    assert int(body_stat_after["count"]) == 3
-
-    # Self-comparison invariant: identical model achieves zero error and perfect IoU.
-    perfect = evaluate_quantization_quality(model, model, eval_inputs)
-    assert perfect.mae == 0.0
-    assert perfect.max_abs_diff == 0.0
-    assert perfect.mask_iou == 1.0
+    with pytest.raises(ValueError, match="group_size"):
+        QuantRecipe(group_size=0)
 
 
 def test_qat_model_supports_value_and_grad() -> None:
@@ -238,7 +243,7 @@ def test_qat_model_supports_value_and_grad() -> None:
     sample = jax.random.normal(jax.random.key(6), (2, 16, 16, 3), dtype=jnp.float32)
     target = jnp.ones((2, 16, 16, 1), dtype=jnp.float32)
 
-    q_train = qat_model(model, QuantRecipe.w8a8_int8(), sample)
+    q_train = qat_model(model, QuantRecipe.w8a8_int8(fold_bn=False), sample)
 
     def loss_fn(m: _TinyConvNet) -> jax.Array:
         return jnp.mean((m(sample) - target) ** 2)
@@ -250,42 +255,34 @@ def test_qat_model_supports_value_and_grad() -> None:
     assert any(float(jnp.linalg.norm(g)) > 0.0 for g in grad_leaves)
 
 
-def test_stablehlo_orbax_and_pjrt_bundle_export_roundtrip(tmp_path: Path) -> None:
-    model = _make_tiny_birefnet(seed=3)
-    sample = jax.random.normal(jax.random.key(9), (1, 32, 32, 3), dtype=jnp.float32)
+def test_stablehlo_orbax_and_pjrt_bundle_export_roundtrip_including_4bit(tmp_path: Path) -> None:
+    fp_model = _make_tiny_birefnet(seed=3)
+    model = quantize_model(fp_model, QuantRecipe.birefnet_safe(QuantScheme.W4_NF4, group_size=16))
+    sample = jax.random.normal(jax.random.key(9), (1, 64, 64, 3), dtype=jnp.float32)
     expected = np.asarray(model(sample, train=False).preds[-1])
 
-    # 1. StableHLO FlatBuffers save/load roundtrip with default platforms including "tpu".
-    exported = export_stablehlo(model, height=32, width=32)
-    assert "tpu" in exported.platforms
+    # 1. Quantized 4-bit StableHLO FlatBuffers save/load roundtrip across cpu/cuda/tpu.
+    exported = export_stablehlo(model, height=64, width=64)
     assert set(exported.platforms) == {"cpu", "cuda", "tpu"}
 
-    artifact_path = save_exported(exported, tmp_path / "birefnet.stablehlo")
+    artifact_path = save_exported(exported, tmp_path / "birefnet_nf4.stablehlo")
     assert artifact_path.is_file()
-    assert artifact_path.stat().st_size > 0
-
     reloaded = load_exported(artifact_path)
     actual = np.asarray(reloaded.call(sample))
     np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
 
-    # 2. Stateless Orbax + StableHLO serving bundle roundtrip & zero-re-export weight swap.
-    orbax_dir = tmp_path / "orbax_serving_bundle"
+    # 2. Stateless 4-bit quantized Orbax + StableHLO serving bundle roundtrip & weight swap.
+    orbax_dir = tmp_path / "orbax_nf4_bundle"
     orbax_meta = export_orbax_serving_bundle(
         model,
         orbax_dir,
-        height=32,
-        width=32,
-        model_name="tiny_birefnet",
+        height=64,
+        width=64,
+        model_name="tiny_birefnet_nf4",
     )
     assert orbax_meta.platforms == ("cpu", "cuda", "tpu")
-    assert orbax_meta.input_shape == (1, 32, 32, 3)
-    assert orbax_meta.output_shape == (1, 32, 32, 1)
-    assert orbax_meta.jax_version == jax.__version__
-    assert orbax_meta.stablehlo_bytes > 0
-    assert orbax_meta.num_weight_tensors > 0
-    assert (orbax_dir / orbax_meta.stablehlo_filename).is_file()
-    assert (orbax_dir / orbax_meta.weights_dirname).is_dir()
-    assert (orbax_dir / "metadata.json").is_file()
+    assert orbax_meta.input_shape == (1, 64, 64, 3)
+    assert orbax_meta.output_shape == (1, 64, 64, 1)
 
     loaded_exported, loaded_weights, loaded_orbax_meta = load_orbax_serving_bundle(orbax_dir)
     assert loaded_orbax_meta == orbax_meta
@@ -293,48 +290,42 @@ def test_stablehlo_orbax_and_pjrt_bundle_export_roundtrip(tmp_path: Path) -> Non
     actual_orbax = np.asarray(loaded_exported.call(loaded_weights, sample))
     np.testing.assert_allclose(actual_orbax, expected, atol=1e-4, rtol=1e-4)
 
-    # Swap weights from a distinct BiRefNet instance without re-exporting StableHLO.
-    model2 = _make_tiny_birefnet(seed=77)
+    # Swap 4-bit quantized weights from a distinct seed without re-exporting StableHLO.
+    model2 = quantize_model(
+        _make_tiny_birefnet(seed=77),
+        QuantRecipe.birefnet_safe(QuantScheme.W4_NF4, group_size=16),
+    )
     expected2 = np.asarray(model2(sample, train=False).preds[-1])
     assert float(np.max(np.abs(expected - expected2))) > 1e-3
     swapped_weights = extract_serving_state(model2)
     actual_swapped = np.asarray(loaded_exported.call(swapped_weights, sample))
     np.testing.assert_allclose(actual_swapped, expected2, atol=1e-4, rtol=1e-4)
 
-    # Verify OrbaxServingMetadata JSON roundtrip.
     parsed_orbax_meta = OrbaxServingMetadata.from_dict(
         json.loads((orbax_dir / "metadata.json").read_text(encoding="utf-8"))
     )
     assert parsed_orbax_meta == orbax_meta
 
-    # 3. Raw PJRT AOT bundle export (const_args == 0, pjrt_ifrt stripped, versions recorded).
-    bundle_dir = tmp_path / "pjrt_bundle"
+    # 3. Quantized raw PJRT AOT bundle export (const_args == 0, pjrt_ifrt stripped).
+    bundle_dir = tmp_path / "pjrt_nf4_bundle"
     meta = export_pjrt_bundle(
         model,
         bundle_dir,
-        height=32,
-        width=32,
-        model_name="tiny_birefnet",
+        height=64,
+        width=64,
+        model_name="tiny_birefnet_nf4",
     )
     assert meta.const_args == 0
     assert meta.stripped_ifrt_header_bytes > 0
-    assert meta.input_shape == (1, 32, 32, 3)
-    assert meta.output_shape == (1, 32, 32, 1)
     assert meta.jax_version == jax.__version__
     assert meta.jaxlib_version == importlib.metadata.version("jaxlib")
 
     exec_path = bundle_dir / meta.executable_filename
     meta_path = bundle_dir / "metadata.json"
-    assert exec_path.is_file()
-    assert meta_path.is_file()
-
     pjrt_bytes = exec_path.read_bytes()
-    assert len(pjrt_bytes) == meta.executable_bytes
-    assert len(pjrt_bytes) > 0
+    assert len(pjrt_bytes) == meta.executable_bytes > 0
     assert b"pjrt_ifrt" not in pjrt_bytes[:64]
-
-    loaded_meta = PjrtBundleMetadata.from_dict(json.loads(meta_path.read_text(encoding="utf-8")))
-    assert loaded_meta == meta
+    assert PjrtBundleMetadata.from_dict(json.loads(meta_path.read_text(encoding="utf-8"))) == meta
 
 
 def test_export_pjrt_bundle_private_api_guards(

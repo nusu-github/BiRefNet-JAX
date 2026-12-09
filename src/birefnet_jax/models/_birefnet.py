@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -26,7 +26,15 @@ from birefnet_jax.backbones._swin import (
     swin_v1_s,
     swin_v1_t,
 )
-from birefnet_jax.models._aspp import ASPP, ASPPDeformable
+from birefnet_jax.models._aspp import (
+    ASPP,
+    ASPPDeformable,
+    _ASPPModule,
+    _ASPPModuleDeformable,
+    _GlobalAvgPoolBlock,
+    conv_bn_forward,
+    fold_conv_bn_inplace,
+)
 from birefnet_jax.models._blocks import (
     BasicDecBlk,
     BasicLatBlk,
@@ -35,10 +43,15 @@ from birefnet_jax.models._blocks import (
     ResBlk,
     SimpleConvs,
 )
+from birefnet_jax.models._deform_conv import can_fuse_conv_weights, unwrap_conv_kernel
 from birefnet_jax.models._interpolate import bilinear_resize
 from birefnet_jax.types import Precision
 
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
+# Cap full-resolution ipt_blk1 intermediate 64-channel buffer to 64 MiB per spatial strip so
+# 2048x2048 (512 MiB FP16 / 1.0 GiB FP32) and 1440x2560 (450 MiB FP16) run in ~32 MiB strips
+# via jax.lax.map without ever materializing a full-res 64-channel tensor (J-DOCUMENTED-MAGIC).
+_MAX_IPT_STRIP_BYTES: int = 64 * 1024 * 1024
 
 
 class BackboneName(StrEnum):
@@ -364,9 +377,7 @@ class _GdtConvBlock(nnx.Module):
         )
 
     def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
-        x = self.conv(x)
-        if self.bn is not None:
-            x = self.bn(x, use_running_average=not train)
+        x = conv_bn_forward(self.conv, self.bn, x, train=train)
         return nnx.relu(x)
 
 
@@ -559,6 +570,135 @@ class Decoder(nnx.Module):
             return _call_dec_block_remat(blk, x, train)
         return blk(x, train=train)
 
+    def _predict_final(self, p1: jax.Array, image: jax.Array, *, train: bool = False) -> jax.Array:
+        """Compute full-resolution ``conv_out1`` output with bounded strip memory.
+
+        Exploits exact linearity of ``1x1`` ``conv_out1``, ``bilinear_resize``, and
+        ``ipt_blk1`` (two linear ``3x3`` convs with no activation) for both unquantized and
+        quantized ``QArray`` parameters:
+        1. Projects ``p1`` (``C_p1 -> 1``) at ``H/4 x W/4`` before resizing only 1 channel
+           (saving 1.5 GiB FP16 / 3.0 GiB FP32 at ``2048x2048``).
+        2. Contracts ``ipt_blk1.conv_out`` (``64 -> C_ipt``) with ``conv_out1`` (``C_ipt -> 1``)
+           into a ``3x3`` ``64 -> 1`` kernel and tiles ``ipt_blk1`` into horizontal row strips
+           when ``B * H * W * 64`` exceeds ``_MAX_IPT_STRIP_BYTES``.
+        """
+        # During Qwix's initial 64x64 parameter-discovery trace or simulated/QAT modes, execute
+        # standard submodule calls so Qwix intercepts every Conv cleanly.
+        can_fuse_final = can_fuse_conv_weights(self.conv_out1) and (
+            not self.config.dec_ipt
+            or self.ipt_blk1 is None
+            or (
+                can_fuse_conv_weights(self.ipt_blk1.conv1)
+                and can_fuse_conv_weights(self.ipt_blk1.conv_out)
+            )
+        )
+        if not can_fuse_final:
+            p1_up = bilinear_resize(p1, (image.shape[1], image.shape[2]), align_corners=True)
+            p1_up = self._inject_ipt(p1_up, image, self.ipt_blk1)
+            return self.conv_out1(p1_up)
+
+        c_p1 = p1.shape[-1]
+        dtype = p1.dtype
+        b, h_img, w_img, img_ch = image.shape
+        w_full = unwrap_conv_kernel(self.conv_out1).astype(dtype)[0, 0]
+        bias_out: jax.Array | None = (
+            self.conv_out1.bias[...].astype(dtype) if self.conv_out1.bias is not None else None
+        )
+
+        # Project p1 at 1/4 resolution before 1-channel bilinear upsampling.
+        p1_proj = jnp.dot(p1, w_full[:c_p1])
+        out = bilinear_resize(p1_proj, (h_img, w_img), align_corners=True)
+
+        if self.config.dec_ipt and self.ipt_blk1 is not None:
+            w_ipt = w_full[c_p1:]  # (C_ipt, 1)
+            img_typed = image.astype(dtype)
+            k1 = unwrap_conv_kernel(self.ipt_blk1.conv1).astype(dtype)
+            b1 = (
+                self.ipt_blk1.conv1.bias[...].astype(dtype)
+                if self.ipt_blk1.conv1.bias is not None
+                else None
+            )
+            k2 = unwrap_conv_kernel(self.ipt_blk1.conv_out).astype(dtype)
+            k_fused = jnp.einsum("hwio,oj->hwij", k2, w_ipt)
+            if self.ipt_blk1.conv_out.bias is not None:
+                b_ipt = jnp.dot(self.ipt_blk1.conv_out.bias[...].astype(dtype), w_ipt)
+                bias_out = b_ipt if bias_out is None else bias_out + b_ipt
+
+            inter_ch = k1.shape[-1]
+            itemsize = jnp.dtype(dtype).itemsize
+            bytes_per_row = max(1, b * w_img * inter_ch * itemsize)
+            if bytes_per_row * h_img <= _MAX_IPT_STRIP_BYTES:
+                h_ipt = jax.lax.conv_general_dilated(
+                    img_typed,
+                    k1,
+                    window_strides=(1, 1),
+                    padding=((1, 1), (1, 1)),
+                    dimension_numbers=("NHWC", "HWIO", "NHWC"),
+                )
+                if b1 is not None:
+                    h_ipt = h_ipt + b1[None, None, None, :]
+                ipt_proj = jax.lax.conv_general_dilated(
+                    h_ipt,
+                    k_fused,
+                    window_strides=(1, 1),
+                    padding=((1, 1), (1, 1)),
+                    dimension_numbers=("NHWC", "HWIO", "NHWC"),
+                )
+            else:
+                raw_tile = max(1, min(h_img, _MAX_IPT_STRIP_BYTES // bytes_per_row))
+                tile_h = max(32, (raw_tile // 32) * 32) if raw_tile >= 32 else raw_tile
+                num_tiles = (h_img + tile_h - 1) // tile_h
+                padded_h = num_tiles * tile_h
+                img_pad = jnp.pad(
+                    img_typed,
+                    ((0, 0), (2, 2 + (padded_h - h_img)), (1, 1), (0, 0)),
+                )
+                local_r = jnp.arange(tile_h + 2, dtype=jnp.int32) - 1
+
+                def _ipt_strip(start: jax.Array) -> jax.Array:
+                    strip = jax.lax.dynamic_slice(
+                        img_pad,
+                        (0, start, 0, 0),
+                        (b, tile_h + 4, w_img + 2, img_ch),
+                    )
+                    h1_s = jax.lax.conv_general_dilated(
+                        strip,
+                        k1,
+                        window_strides=(1, 1),
+                        padding="VALID",
+                        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+                    )
+                    if b1 is not None:
+                        h1_s = h1_s + b1[None, None, None, :]
+                    r_coords = start + local_r
+                    valid_r = (r_coords >= 0) & (r_coords < h_img)
+                    h1_s = jnp.where(
+                        valid_r[None, :, None, None],
+                        h1_s,
+                        jnp.asarray(0.0, dtype=h1_s.dtype),
+                    )
+                    h1_wpad = jnp.pad(h1_s, ((0, 0), (0, 0), (1, 1), (0, 0)))
+                    return jax.lax.conv_general_dilated(
+                        h1_wpad,
+                        k_fused,
+                        window_strides=(1, 1),
+                        padding="VALID",
+                        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+                    )
+
+                step_fn = jax.checkpoint(_ipt_strip) if train else _ipt_strip
+                starts = jnp.arange(num_tiles, dtype=jnp.int32) * tile_h
+                strips = jax.lax.map(step_fn, starts)
+                ipt_proj = jnp.transpose(strips, (1, 0, 2, 3, 4)).reshape(b, padded_h, w_img, 1)[
+                    :, :h_img, :, :
+                ]
+
+            out = out + ipt_proj
+
+        if bias_out is not None:
+            out = out + bias_out[None, None, None, :]
+        return out
+
     def __call__(
         self,
         image: jax.Array,
@@ -665,9 +805,7 @@ class Decoder(nnx.Module):
         h1 = up2 + self.lateral_block2(x1)
         h1 = self._inject_ipt(h1, image, self.ipt_blk2)
         p1 = self._run_dec(self.decoder_block1, h1, train)
-        p1 = bilinear_resize(p1, (image.shape[1], image.shape[2]), align_corners=True)
-        p1 = self._inject_ipt(p1, image, self.ipt_blk1)
-        p1_out = self.conv_out1(p1)
+        p1_out = self._predict_final(p1, image, train=train)
 
         if (
             self.config.ms_supervision
@@ -834,3 +972,101 @@ class BiRefNet(nnx.Module):
             gdt_labels=gdt_labels,
             class_logits=class_logits,
         )
+
+
+_NORM_PATH_SEGMENTS: frozenset[str] = frozenset({"norm", "norm1", "norm2", "norms"})
+
+
+def fold_eval_batch_norms[M: nnx.Module](model: M, *, inplace: bool = False) -> M:
+    """Algebraically fold all eval-mode ``Conv + BatchNorm`` pairs into ``Conv`` weights.
+
+    Eliminates ``BatchNorm`` running-statistic buffers and per-call runtime normalization ops
+    while preserving exact floating-point inference semantics and preparing output-channel
+    scales cleanly for data-free analytical weight quantization.
+
+    Args:
+        model: Target Flax NNX module (typically :class:`BiRefNet`).
+        inplace: Mutate ``model`` directly when ``True``; clone ``model`` first when ``False``.
+
+    Returns:
+        Module with all supported ``Conv + BatchNorm`` pairs folded and ``bn`` attributes cleared.
+    """
+    target = model if inplace else nnx.clone(model)
+    for _, mod in nnx.iter_modules(target):
+        if isinstance(mod, (BasicDecBlk, ResBlk)):
+            if mod.bn_in is not None and fold_conv_bn_inplace(mod.conv_in, mod.bn_in):
+                mod.bn_in = None
+            if mod.bn_out is not None and fold_conv_bn_inplace(mod.conv_out, mod.bn_out):
+                mod.bn_out = None
+        elif isinstance(mod, (_GlobalAvgPoolBlock, _GdtConvBlock)):
+            if mod.bn is not None and fold_conv_bn_inplace(mod.conv, mod.bn):
+                mod.bn = None
+        elif isinstance(mod, _ASPPModule):
+            if mod.bn is not None and fold_conv_bn_inplace(mod.atrous_conv, mod.bn):
+                mod.bn = None
+        elif isinstance(mod, _ASPPModuleDeformable):
+            if mod.bn is not None and fold_conv_bn_inplace(mod.atrous_conv.regular_conv, mod.bn):
+                mod.bn = None
+        elif (
+            isinstance(mod, (ASPP, ASPPDeformable))
+            and mod.bn1 is not None
+            and fold_conv_bn_inplace(mod.conv1, mod.bn1)
+        ):
+            mod.bn1 = None
+    return target
+
+
+def prepare_eval_state[M: nnx.Module](
+    model: M,
+    *,
+    fold_bn: bool = True,
+    inplace: bool = False,
+) -> tuple[nnx.GraphDef[M], nnx.State]:
+    """Fold eval ``BatchNorm`` layers, pre-cast weights to compute dtype, and split ``model``.
+
+    For ``BiRefNet`` configured in ``float16`` or ``bfloat16``:
+    1. Folds all ``Conv + BatchNorm`` pairs in exact ``float32`` (when ``fold_bn=True``).
+    2. Casts all non-``LayerNorm`` ``Conv``/``Linear`` kernels, biases, and quantized ``QArray``
+       scales once to ``model.config.precision``, halving parameter HBM footprint and avoiding
+       per-call dtype conversion ops while keeping ``LayerNorm`` parameters and relative
+       position bias tables in ``float32``.
+    """
+    eval_model = fold_eval_batch_norms(model, inplace=inplace) if fold_bn else model
+    graphdef, state = nnx.split(eval_model)
+    if not isinstance(eval_model, BiRefNet) or eval_model.config.precision is Precision.FLOAT32:
+        return graphdef, state
+
+    target_dtype = eval_model.config.precision.to_dtype()
+    rebuilt: list[tuple[tuple[Any, ...], Any]] = []
+    for path, val in nnx.to_flat_state(state):
+        str_segs = tuple(str(seg) for seg in path)
+        is_norm = any(seg in _NORM_PATH_SEGMENTS or seg.startswith("bn") for seg in str_segs)
+        is_rel_pos = any("relative_position_bias_table" in seg for seg in str_segs)
+        is_qvalue = str_segs[-1] in {"qvalue", "zero_point"}
+        if not is_norm and not is_rel_pos and not is_qvalue:
+            if isinstance(val, nnx.Variable):
+                inner: Any = val.get_value()
+                if isinstance(inner, jax.Array):
+                    if (
+                        jnp.issubdtype(inner.dtype, jnp.floating)
+                        and jnp.dtype(inner.dtype).itemsize >= 2
+                    ):
+                        val = val.replace(value=inner.astype(target_dtype))
+                else:
+                    boxed_inner: Any = inner
+                    sub_arr = getattr(boxed_inner, "array", None)
+                    if sub_arr is not None and hasattr(sub_arr, "astype"):
+                        val = val.replace(
+                            value=boxed_inner.replace(array=sub_arr.astype(target_dtype))
+                        )
+            elif (
+                isinstance(val, jax.Array)
+                and jnp.issubdtype(val.dtype, jnp.floating)
+                and str_segs[-1] == "scale"
+            ):
+                val = val.astype(target_dtype)
+        rebuilt.append((path, val))
+    new_state = nnx.from_flat_state(rebuilt)
+    if inplace:
+        nnx.update(eval_model, new_state)
+    return graphdef, new_state

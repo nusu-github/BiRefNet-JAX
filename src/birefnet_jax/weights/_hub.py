@@ -7,7 +7,10 @@ import tempfile
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+import jax
+import jax.numpy as jnp
 from flax import nnx
 
 from birefnet_jax.models._birefnet import (
@@ -15,10 +18,14 @@ from birefnet_jax.models._birefnet import (
     BiRefNetConfig,
     birefnet_swin_l_config,
     birefnet_swin_t_config,
+    prepare_eval_state,
 )
 from birefnet_jax.types import Precision
 from birefnet_jax.weights._converters import load_birefnet_weights
 from birefnet_jax.weights._pytorch_io import load_pytorch_state_dict, load_safetensors_state_dict
+
+if TYPE_CHECKING:
+    from birefnet_jax.quantize._recipes import QuantRecipe, QuantScheme
 
 _HF_BASE_URL = "https://huggingface.co"
 _CHUNK_BYTES = 1024 * 1024  # 1 MiB
@@ -201,21 +208,40 @@ def download_weights(
     return dest_path
 
 
+def _active_default_device() -> Any:
+    """Return the active default JAX device, respecting ``jax.default_device`` contexts."""
+    probe = jnp.empty((0,), dtype=jnp.float32)
+    devices = probe.devices()
+    if devices:
+        return next(iter(devices))
+    return jax.devices()[0]
+
+
 def load_pretrained(
     model_name: str,
     *,
     precision: Precision = Precision.FLOAT32,
     remat: bool = False,
+    quantize: QuantRecipe | QuantScheme | str | None = None,
+    eval_mode: bool = False,
     cache_dir: str | Path | None = None,
     force_download: bool = False,
     rngs: nnx.Rngs | None = None,
 ) -> BiRefNet:
     """Instantiate a registered pretrained :class:`BiRefNet` model and load its weights.
 
+    Stages random parameter initialization, checkpoint loading, optional eval ``BatchNorm``
+    folding/casting, and optional data-free analytical weight quantization on host CPU memory
+    before transferring only the final compact state onto the active accelerator device.
+
     Args:
         model_name: Key in :data:`PRETRAINED_MODELS`.
         precision: Target compute precision.
         remat: Whether to enable activation checkpointing.
+        quantize: Optional :class:`QuantRecipe`, :class:`QuantScheme`, or scheme name string
+            applying data-free analytical weight quantization on CPU prior to device transfer.
+        eval_mode: When ``True``, folds eval ``BatchNorm`` layers and pre-casts weights to
+            ``precision`` in place on CPU before transferring to the accelerator.
         cache_dir: Optional cache root directory.
         force_download: Whether to bypass cached weights.
         rngs: Optional NNX RNG collection (defaults to ``nnx.Rngs(0)``).
@@ -238,12 +264,37 @@ def load_pretrained(
         force_download=force_download,
     )
     config = replace(spec.config, precision=precision, remat=remat)
-    model = BiRefNet(config, rngs=rngs if rngs is not None else nnx.Rngs(0))
+    target_device = _active_default_device()
+    cpu_device = jax.devices("cpu")[0]
 
-    if weights_path.suffix == ".safetensors":
-        state_dict = load_safetensors_state_dict(weights_path)
-    else:
-        state_dict = load_pytorch_state_dict(weights_path)
+    with jax.default_device(cpu_device):
+        model = BiRefNet(config, rngs=rngs if rngs is not None else nnx.Rngs(0))
+        if weights_path.suffix == ".safetensors":
+            state_dict = load_safetensors_state_dict(weights_path)
+        else:
+            state_dict = load_pytorch_state_dict(weights_path)
+        load_birefnet_weights(model, state_dict, strict=True)
+        del state_dict
 
-    load_birefnet_weights(model, state_dict, strict=True)
+        if quantize is not None:
+            from birefnet_jax.quantize._recipes import (
+                QuantRecipe,
+                QuantScheme,
+                quantize_model,
+            )
+
+            recipe = (
+                quantize
+                if isinstance(quantize, QuantRecipe)
+                else QuantRecipe.birefnet_safe(scheme=QuantScheme(quantize))
+            )
+            model = quantize_model(model, recipe, inplace=True)
+        elif eval_mode:
+            prepare_eval_state(model, fold_bn=True, inplace=True)
+
+    if target_device != cpu_device:
+        graphdef, cpu_state = nnx.split(model)
+        dev_state = jax.device_put(cpu_state, target_device)
+        model = nnx.merge(graphdef, dev_state)
+
     return model

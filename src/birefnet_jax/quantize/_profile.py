@@ -13,6 +13,7 @@ from flax import nnx
 from jax.experimental.compilation_cache import compilation_cache
 
 from birefnet_jax.models import BiRefNet, BiRefNetOutput
+from birefnet_jax.models._birefnet import prepare_eval_state
 
 _CACHE_ENV_VAR = "BIREFNET_JAX_CACHE_DIR"
 
@@ -85,21 +86,23 @@ def benchmark_model(
         raise ValueError(msg)
 
     is_birefnet = isinstance(model, BiRefNet)
+    graphdef, state = prepare_eval_state(model)
 
-    @nnx.jit
-    def step(m: nnx.Module, x: jax.Array) -> jax.Array:
+    @jax.jit
+    def step(st: nnx.State, x: jax.Array) -> jax.Array:
+        m = nnx.merge(graphdef, st)
         out = m(x, train=False) if is_birefnet else m(x)  # type: ignore[operator]
         if isinstance(out, BiRefNetOutput):
             return out.preds[-1]
         return out
 
     for _ in range(warmup):
-        jax.block_until_ready(step(model, sample_input))
+        jax.block_until_ready(step(state, sample_input))
 
     latencies_ms: list[float] = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        out = step(model, sample_input)
+        out = step(state, sample_input)
         jax.block_until_ready(out)
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 

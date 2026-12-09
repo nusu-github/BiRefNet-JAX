@@ -32,6 +32,41 @@ def _resize_axis_align_corners(x: jax.Array, axis: int, out_size: int) -> jax.Ar
     )
 
 
+def _resize_2d_align_corners(x: jax.Array, h_out: int, w_out: int) -> jax.Array:
+    """Fused single-pass 2D NHWC bilinear resize with ``align_corners=True``.
+
+    Avoids materializing intermediate ``(B, H_out, W_in, C)`` buffers by computing
+    flat 2D spatial indices directly and blending four corners via three FMA lerps.
+    """
+    b, h_in, w_in, c = x.shape
+    cy = jnp.linspace(0.0, float(h_in - 1), h_out, dtype=jnp.float32)
+    cx = jnp.linspace(0.0, float(w_in - 1), w_out, dtype=jnp.float32)
+    y0 = jnp.floor(cy).astype(jnp.int32)
+    x0 = jnp.floor(cx).astype(jnp.int32)
+    y1 = jnp.minimum(y0 + 1, h_in - 1)
+    x1 = jnp.minimum(x0 + 1, w_in - 1)
+
+    ay = (cy - y0.astype(jnp.float32)).astype(x.dtype)[None, :, None, None]
+    ax = (cx - x0.astype(jnp.float32)).astype(x.dtype)[None, None, :, None]
+
+    x_flat = x.reshape(b, h_in * w_in, c)
+    r0 = y0[:, None] * w_in
+    r1 = y1[:, None] * w_in
+    idx00 = (r0 + x0[None, :]).reshape(-1)
+    idx01 = (r0 + x1[None, :]).reshape(-1)
+    idx10 = (r1 + x0[None, :]).reshape(-1)
+    idx11 = (r1 + x1[None, :]).reshape(-1)
+
+    v00 = x_flat[:, idx00, :].reshape(b, h_out, w_out, c)
+    v01 = x_flat[:, idx01, :].reshape(b, h_out, w_out, c)
+    v10 = x_flat[:, idx10, :].reshape(b, h_out, w_out, c)
+    v11 = x_flat[:, idx11, :].reshape(b, h_out, w_out, c)
+
+    top = v00 + (v01 - v00) * ax
+    bot = v10 + (v11 - v10) * ax
+    return top + (bot - top) * ay
+
+
 def bilinear_resize(
     x: jax.Array,
     target_hw: tuple[int, int],
@@ -76,9 +111,12 @@ def bilinear_resize(
             antialias=False,
         ).astype(x.dtype)
 
-    # Order the two 1D passes to minimize intermediate activation footprint.
-    if h_out * w_in <= h_in * w_out:
-        y = _resize_axis_align_corners(x, axis=1, out_size=h_out)
-        return _resize_axis_align_corners(y, axis=2, out_size=w_out)
-    y = _resize_axis_align_corners(x, axis=2, out_size=w_out)
-    return _resize_axis_align_corners(y, axis=1, out_size=h_out)
+    # Degenerate 1-pixel or single-axis resize uses minimal 1D passes (2 gathers instead of 4).
+    if h_in == h_out or w_in == w_out or h_in == 1 or w_in == 1 or h_out == 1 or w_out == 1:
+        if h_out * w_in <= h_in * w_out:
+            y = _resize_axis_align_corners(x, axis=1, out_size=h_out)
+            return _resize_axis_align_corners(y, axis=2, out_size=w_out)
+        y = _resize_axis_align_corners(x, axis=2, out_size=w_out)
+        return _resize_axis_align_corners(y, axis=1, out_size=h_out)
+
+    return _resize_2d_align_corners(x, h_out, w_out)
