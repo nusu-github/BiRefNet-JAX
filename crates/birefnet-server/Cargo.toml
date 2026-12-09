@@ -1,0 +1,30 @@
+[package]
+name = "birefnet-server"
+description = "Python-free BiRefNet-JAX server inference over the OpenXLA PJRT C API and Axum HTTP."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "birefnet-server"
+path = "src/main.rs"
+
+[dependencies]
+birefnet-core.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+image.workspace = true
+mimalloc.workspace = true
+ryft-pjrt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -22,6 +22,8 @@ from birefnet_jax.models import (
 from birefnet_jax.models._deform_conv import can_fuse_conv_weights
 from birefnet_jax.quantize import (
     BenchmarkResult,
+    IreeBundleMetadata,
+    LitertBundleMetadata,
     ModelMemoryReport,
     OrbaxServingMetadata,
     PjrtBundleMetadata,
@@ -29,14 +31,18 @@ from birefnet_jax.quantize import (
     QuantizationEvalReport,
     QuantRecipe,
     QuantScheme,
+    StablehloBundleMetadata,
     UnsupportedQuantizationError,
     benchmark_model,
     enable_compilation_cache,
     estimate_model_bytes,
     evaluate_quantization_quality,
+    export_iree_bundle,
+    export_litert_bundle,
     export_orbax_serving_bundle,
     export_pjrt_bundle,
     export_stablehlo,
+    export_stablehlo_bundle,
     extract_serving_state,
     load_exported,
     load_orbax_serving_bundle,
@@ -326,6 +332,81 @@ def test_stablehlo_orbax_and_pjrt_bundle_export_roundtrip_including_4bit(tmp_pat
     assert len(pjrt_bytes) == meta.executable_bytes > 0
     assert b"pjrt_ifrt" not in pjrt_bytes[:64]
     assert PjrtBundleMetadata.from_dict(json.loads(meta_path.read_text(encoding="utf-8"))) == meta
+
+    # 4. Portable raw StableHLO VHLO bytecode bundle (for native PJRT_Client_Compile).
+    vhlo_dir = tmp_path / "vhlo_nf4_bundle"
+    vhlo_meta = export_stablehlo_bundle(
+        model,
+        vhlo_dir,
+        height=64,
+        width=64,
+        model_name="tiny_birefnet_nf4",
+    )
+    assert vhlo_meta.platforms == ("cpu", "cuda", "tpu")
+    assert vhlo_meta.input_shape == (1, 64, 64, 3)
+    assert vhlo_meta.output_shape == (1, 64, 64, 1)
+    vhlo_bytes = (vhlo_dir / vhlo_meta.bytecode_filename).read_bytes()
+    assert len(vhlo_bytes) == vhlo_meta.bytecode_bytes > 0
+    assert vhlo_bytes.startswith(b"ML\xefR")
+    assert (
+        StablehloBundleMetadata.from_dict(
+            json.loads((vhlo_dir / "metadata.json").read_text(encoding="utf-8"))
+        )
+        == vhlo_meta
+    )
+
+    # 5. LiteRT metadata roundtrip and optional converter smoke test when installed.
+    sample_litert_meta = LitertBundleMetadata(
+        model_name="tiny_birefnet",
+        input_shape=(1, 64, 64, 3),
+        input_dtype="float32",
+        output_shape=(1, 64, 64, 1),
+        output_dtype="float32",
+        model_bytes=1234,
+        jax_version=jax.__version__,
+    )
+    assert LitertBundleMetadata.from_dict(sample_litert_meta.to_dict()) == sample_litert_meta
+    try:
+        litert_dir = tmp_path / "litert_bundle"
+        litert_meta = export_litert_bundle(
+            fp_model,
+            litert_dir,
+            height=64,
+            width=64,
+            model_name="tiny_birefnet",
+        )
+        tflite_bytes = (litert_dir / litert_meta.model_filename).read_bytes()
+        assert len(tflite_bytes) == litert_meta.model_bytes > 0
+        assert b"TFL3" in tflite_bytes[:16]
+    except ImportError:
+        pass
+
+    # 6. IREE metadata roundtrip and optional compiler smoke test when installed.
+    sample_iree_meta = IreeBundleMetadata(
+        model_name="tiny_birefnet",
+        target_backend="llvm-cpu",
+        input_shape=(1, 64, 64, 3),
+        input_dtype="float32",
+        output_shape=(1, 64, 64, 1),
+        output_dtype="float32",
+        vmfb_bytes=2048,
+        entry_function="jit_infer.main",
+        jax_version=jax.__version__,
+    )
+    assert IreeBundleMetadata.from_dict(sample_iree_meta.to_dict()) == sample_iree_meta
+    try:
+        iree_dir = tmp_path / "iree_bundle"
+        iree_meta = export_iree_bundle(
+            fp_model,
+            iree_dir,
+            height=64,
+            width=64,
+            model_name="tiny_birefnet",
+        )
+        vmfb_bytes = (iree_dir / iree_meta.vmfb_filename).read_bytes()
+        assert len(vmfb_bytes) == iree_meta.vmfb_bytes > 0
+    except ImportError:
+        pass
 
 
 def test_export_pjrt_bundle_private_api_guards(

@@ -25,6 +25,10 @@ High-resolution dichotomous image segmentation (**BiRefNet v1**) implemented nat
 | `birefnet_jax.inference` | Image preprocessing, two-pass blur-fusion foreground estimation, RGBA cutout, and `BiRefNetPredictor` |
 | `birefnet_jax.quantize` | Data-free Qwix recipes (`W8_INT8`, `W4_NF4`, `W4_INT4`, `W8A8_INT8`, `W8A8_FP8`), memory auditing, StableHLO/Orbax/PJRT export, compilation cache, benchmarking, and XProf tracing |
 | `birefnet_jax.cli` | `birefnet-jax` CLI entry point (`segment`, `train`, `quantize`, `export`) |
+| `crates/birefnet-core` | Pure-Rust NHWC preprocessing, `align_corners=True` mask postprocessing, blur-fusion cutouts, and bundle metadata |
+| `crates/birefnet-server` | Python-free server runtime (`ryft-pjrt` OpenXLA PJRT C API + `axum` HTTP API) |
+| `crates/birefnet-client` | Python-free on-device client CLI (`litert` Google LiteRT 2.x XNNPACK CPU / ML Drift GPU) |
+| `crates/birefnet-iree` | Python-free cross-platform client CLI (`eerie` IREE `.vmfb` HAL/VM runtime for CPU, Vulkan, Metal) |
 
 ## Supported Pretrained Models
 
@@ -94,6 +98,58 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
 # Export a standalone raw PJRT AOT bundle (embedded weights, const_args == 0)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
     --model BiRefNet_lite --format pjrt -o artifacts/birefnet_pjrt --height 512 --width 512
+
+# Export portable StableHLO VHLO bytecode for hardware-independent PJRT compilation
+XLA_PYTHON_CLIENT_PREALLOCATE=false uv run birefnet-jax export \
+    --model BiRefNet_lite --format vhlo -o artifacts/birefnet_vhlo --height 512 --width 512 --platforms cpu,cuda,tpu
+
+# Export a Google LiteRT (.tflite) on-device bundle directly from StableHLO (no TensorFlow)
+JAX_PLATFORMS=cpu uv run --with litert-converter birefnet-jax export \
+    --model BiRefNet_lite --format litert -o artifacts/birefnet_litert --height 512 --width 512
+
+# Export an AOT-compiled IREE (.vmfb) bundle directly from StableHLO (llvm-cpu, vulkan-spirv, metal-spirv)
+JAX_PLATFORMS=cpu uv run --with iree-base-compiler==3.13.0 birefnet-jax export \
+    --model BiRefNet_lite --format iree --iree-backend llvm-cpu -o artifacts/birefnet_iree --height 512 --width 512
+```
+
+## Python-Free Rust Inference (Server & Client)
+
+The Rust workspace (`Cargo.toml`, Edition 2024, `#![forbid(unsafe_code)]`) provides three separate Python-free inference runtimes sharing `crates/birefnet-core`:
+
+- **Server (`birefnet-server`)** — Drives the OpenXLA **PJRT C API** (`ryft-pjrt`) over either an AOT-compiled `executable.pjrt` bundle (`--format pjrt`, zero-compile load) or portable StableHLO VHLO bytecode (`--format vhlo`, compiled on startup via `PJRT_Client_Compile`), exposed via an `axum` HTTP API (`GET /health`, `POST /segment`) and a single-shot `infer` subcommand.
+- **Client — LiteRT (`birefnet-client`)** — Drives **Google LiteRT 2.x** (`litert`, XNNPACK CPU / ML Drift GPU) directly on `.tflite` models exported from `jax.export` StableHLO via `litert-converter` (`--format litert`), packaged as a standalone on-device CLI.
+- **Client — IREE (`birefnet-iree`)** — Drives the **IREE HAL/VM runtime** (`eerie`) directly on AOT-compiled `.vmfb` modules (`--format iree`), targeting multi-threaded CPU (`local-task`), Vulkan (`vulkan`), or Apple Metal (`metal`).
+
+```bash
+# Build both Python-free binaries
+cargo build --release --workspace
+
+# --- Server (OpenXLA PJRT + Axum HTTP) ---
+# Start HTTP server using built-in CPU PJRT plugin (portable VHLO bundle)
+./target/release/birefnet-server serve --bundle artifacts/birefnet_vhlo --plugin cpu --bind 127.0.0.1:8080
+
+# Or load a CUDA PJRT plugin (e.g. from jax-cuda13-pjrt) with an AOT executable.pjrt bundle
+./target/release/birefnet-server serve \
+    --bundle artifacts/birefnet_pjrt \
+    --plugin .venv/lib/python3.13/site-packages/jax_plugins/xla_cuda13/xla_cuda_plugin.so \
+    --bind 127.0.0.1:8080
+
+# Call the HTTP server
+curl -s http://127.0.0.1:8080/health
+curl -s -X POST "http://127.0.0.1:8080/segment?format=rgba&refine=true" \
+    --data-binary @photo.jpg -o cutout_server.png
+
+# --- Client (Google LiteRT on-device CLI) ---
+# Run standalone client inference (auto prefers ML Drift GPU with XNNPACK CPU fallback)
+./target/release/birefnet-client \
+    --model artifacts/birefnet_litert \
+    photo.jpg -o cutout_client.png --accelerator auto
+
+# --- Client (IREE .vmfb HAL/VM CLI) ---
+# Run standalone IREE inference (auto matches target_backend: local-task, vulkan, metal)
+./target/release/birefnet-iree \
+    --bundle artifacts/birefnet_iree \
+    photo.jpg -o cutout_iree.png --driver auto
 ```
 
 ## Python Quickstart
@@ -217,7 +273,6 @@ exported, weights, loaded_meta = load_orbax_serving_bundle("artifacts/birefnet_l
 uv run ruff format --check src tests examples
 uv run ruff check src tests examples
 uv run pyrefly check
-uv run pyright src examples
 
 # CPU-only portable test suite (matches GitHub Actions CI)
 JAX_PLATFORMS=cpu uv run pytest -m "not parity and not gpu" -v
@@ -227,4 +282,10 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest -m "not parity" -v
 
 # Upstream PyTorch numerical parity suite (requires `--group reference`)
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest tests/parity/ -v
+
+# Rust formatting, linting, tests, and docs
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo doc --workspace --no-deps
 ```

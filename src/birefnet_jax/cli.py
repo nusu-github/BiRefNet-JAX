@@ -28,9 +28,12 @@ from birefnet_jax.quantize import (
     benchmark_model,
     estimate_model_bytes,
     evaluate_quantization_quality,
+    export_iree_bundle,
+    export_litert_bundle,
     export_orbax_serving_bundle,
     export_pjrt_bundle,
     export_stablehlo,
+    export_stablehlo_bundle,
     quantize_model,
     save_exported,
 )
@@ -364,6 +367,50 @@ def _cmd_export(args: argparse.Namespace) -> int:
             f"weights={meta.num_weight_tensors} tensors, platforms={','.join(meta.platforms)}) "
             f"-> {args.output}"
         )
+    elif args.format == "vhlo":
+        platforms = tuple(p.strip() for p in args.platforms.split(",") if p.strip())
+        vhlo_meta = export_stablehlo_bundle(
+            model,
+            args.output,
+            height=args.height,
+            width=args.width,
+            dtype=dtype,
+            platforms=platforms,
+            model_name=args.model,
+        )
+        print(
+            f"Exported StableHLO VHLO bundle ({vhlo_meta.bytecode_bytes} bytes, "
+            f"platforms={','.join(vhlo_meta.platforms)}) -> {args.output}"
+        )
+    elif args.format == "litert":
+        litert_meta = export_litert_bundle(
+            model,
+            args.output,
+            height=args.height,
+            width=args.width,
+            dtype=dtype,
+            model_name=args.model,
+        )
+        print(
+            f"Exported LiteRT bundle ({litert_meta.model_bytes} bytes, "
+            f"signature={litert_meta.signature_name}) -> {args.output}"
+        )
+    elif args.format == "iree":
+        iree_meta = export_iree_bundle(
+            model,
+            args.output,
+            height=args.height,
+            width=args.width,
+            dtype=dtype,
+            target_backend=args.iree_backend,
+            target_cpu=args.iree_cpu,
+            model_name=args.model,
+        )
+        print(
+            f"Exported IREE bundle ({iree_meta.vmfb_bytes} bytes, "
+            f"backend={iree_meta.target_backend}, entry={iree_meta.entry_function}) "
+            f"-> {args.output}"
+        )
     else:
         meta = export_pjrt_bundle(
             model,
@@ -533,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     exp = subparsers.add_parser(
         "export",
-        help="Export BiRefNet to StableHLO, an Orbax serving bundle, or a raw PJRT bundle.",
+        help="Export BiRefNet to StableHLO, VHLO, Orbax, PJRT, LiteRT, or IREE bundles.",
     )
     exp.add_argument(
         "--model",
@@ -545,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument(
         "--format",
         default="stablehlo",
-        choices=("stablehlo", "pjrt", "orbax"),
+        choices=("stablehlo", "vhlo", "pjrt", "orbax", "litert", "iree"),
         help="Export artifact format.",
     )
     exp.add_argument(
@@ -553,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         required=True,
         type=str,
-        help="Output file (for stablehlo) or directory (for pjrt or orbax).",
+        help="Output file (for stablehlo) or directory (for vhlo, pjrt, orbax, litert, or iree).",
     )
     exp.add_argument(
         "--height", default=1024, type=_parse_positive_int, help="Export input height."
@@ -588,6 +635,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=_DEFAULT_PLATFORMS,
         type=str,
         help="Comma-separated target platforms for StableHLO / Orbax export.",
+    )
+    exp.add_argument(
+        "--iree-backend",
+        default="llvm-cpu",
+        choices=("llvm-cpu", "vulkan-spirv", "metal-spirv", "cuda"),
+        help="IREE HAL target backend when --format iree is selected.",
+    )
+    exp.add_argument(
+        "--iree-cpu",
+        default="host",
+        type=str,
+        help="Target CPU architecture for --iree-backend llvm-cpu (e.g. 'host' or 'generic').",
     )
     exp.set_defaults(handler=_cmd_export)
 

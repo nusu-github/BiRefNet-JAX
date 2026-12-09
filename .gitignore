@@ -14,6 +14,7 @@ build/
 /_references/
 
 # Model weights, checkpoints, and outputs
+/artifacts/
 /checkpoints/
 /weights/
 /outputs/
@@ -21,9 +22,13 @@ build/
 *.pt
 *.safetensors
 *.pjrt
+*.vhlo
+*.tflite
+*.vmfb
 *.onnx
 
 # Native Rust build artifacts
+/target/
 /native/birefnet-pjrt-rs/target/
 
 # Profiling and logs

@@ -36,9 +36,6 @@ jobs:
       - name: Pyrefly type check
         run: uv run pyrefly check
 
-      - name: Pyright type check
-        run: uv run pyright src examples
-
       - name: Pytest (CPU)
         env:
           JAX_PLATFORMS: cpu

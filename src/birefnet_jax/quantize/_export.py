@@ -1,10 +1,13 @@
 """StableHLO serialization, Orbax serving bundles, and raw PJRT AOT export for BiRefNet models."""
 
+import importlib
 import importlib.metadata
 import json
 import os
+import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -51,6 +54,135 @@ def _ensure_nnx_state_export_registered() -> None:
         if _NNX_STATE_SERIALIZED_NAME not in str(exc):
             raise
     _NNX_STATE_REGISTERED = True
+
+
+@dataclass(frozen=True, slots=True)
+class StablehloBundleMetadata:
+    """Metadata describing a portable raw StableHLO (VHLO bytecode) bundle for native PJRT."""
+
+    model_name: str
+    platforms: tuple[str, ...]
+    input_shape: tuple[int, int, int, int]
+    input_dtype: str
+    output_shape: tuple[int, int, int, int]
+    output_dtype: str
+    bytecode_filename: str = "model.vhlo"
+    bytecode_bytes: int = 0
+    jax_version: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize metadata to a JSON-compatible dictionary."""
+        data = asdict(self)
+        data["platforms"] = list(self.platforms)
+        data["input_shape"] = list(self.input_shape)
+        data["output_shape"] = list(self.output_shape)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StablehloBundleMetadata":
+        """Reconstruct :class:`StablehloBundleMetadata` from a decoded JSON dictionary."""
+        in_shape = tuple(int(v) for v in data["input_shape"])
+        out_shape = tuple(int(v) for v in data["output_shape"])
+        if len(in_shape) != 4 or len(out_shape) != 4:
+            msg = f"Expected 4D input/output shapes, got {in_shape} and {out_shape}."
+            raise ValueError(msg)
+        return cls(
+            model_name=str(data["model_name"]),
+            platforms=tuple(str(p) for p in data["platforms"]),
+            input_shape=(in_shape[0], in_shape[1], in_shape[2], in_shape[3]),
+            input_dtype=str(data["input_dtype"]),
+            output_shape=(out_shape[0], out_shape[1], out_shape[2], out_shape[3]),
+            output_dtype=str(data["output_dtype"]),
+            bytecode_filename=str(data.get("bytecode_filename", "model.vhlo")),
+            bytecode_bytes=int(data.get("bytecode_bytes", 0)),
+            jax_version=str(data.get("jax_version", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LitertBundleMetadata:
+    """Metadata describing a Google LiteRT (``.tflite``) bundle exported from StableHLO."""
+
+    model_name: str
+    input_shape: tuple[int, int, int, int]
+    input_dtype: str
+    output_shape: tuple[int, int, int, int]
+    output_dtype: str
+    model_filename: str = "model.tflite"
+    model_bytes: int = 0
+    signature_name: str = "serving_default"
+    jax_version: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize metadata to a JSON-compatible dictionary."""
+        data = asdict(self)
+        data["input_shape"] = list(self.input_shape)
+        data["output_shape"] = list(self.output_shape)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "LitertBundleMetadata":
+        """Reconstruct :class:`LitertBundleMetadata` from a decoded JSON dictionary."""
+        in_shape = tuple(int(v) for v in data["input_shape"])
+        out_shape = tuple(int(v) for v in data["output_shape"])
+        if len(in_shape) != 4 or len(out_shape) != 4:
+            msg = f"Expected 4D input/output shapes, got {in_shape} and {out_shape}."
+            raise ValueError(msg)
+        return cls(
+            model_name=str(data["model_name"]),
+            input_shape=(in_shape[0], in_shape[1], in_shape[2], in_shape[3]),
+            input_dtype=str(data["input_dtype"]),
+            output_shape=(out_shape[0], out_shape[1], out_shape[2], out_shape[3]),
+            output_dtype=str(data["output_dtype"]),
+            model_filename=str(data.get("model_filename", "model.tflite")),
+            model_bytes=int(data.get("model_bytes", 0)),
+            signature_name=str(data.get("signature_name", "serving_default")),
+            jax_version=str(data.get("jax_version", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IreeBundleMetadata:
+    """Metadata describing an AOT-compiled IREE (``.vmfb``) bundle exported from StableHLO."""
+
+    model_name: str
+    target_backend: str
+    input_shape: tuple[int, int, int, int]
+    input_dtype: str
+    output_shape: tuple[int, int, int, int]
+    output_dtype: str
+    vmfb_filename: str = "model.vmfb"
+    vmfb_bytes: int = 0
+    entry_function: str = "jit_infer.main"
+    jax_version: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize metadata to a JSON-compatible dictionary."""
+        data = asdict(self)
+        data["input_shape"] = list(self.input_shape)
+        data["output_shape"] = list(self.output_shape)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "IreeBundleMetadata":
+        """Reconstruct :class:`IreeBundleMetadata` from a decoded JSON dictionary."""
+        in_shape = tuple(int(v) for v in data["input_shape"])
+        out_shape = tuple(int(v) for v in data["output_shape"])
+        if len(in_shape) != 4 or len(out_shape) != 4:
+            msg = f"Expected 4D input/output shapes, got {in_shape} and {out_shape}."
+            raise ValueError(msg)
+        return cls(
+            model_name=str(data["model_name"]),
+            target_backend=str(data.get("target_backend", "llvm-cpu")),
+            input_shape=(in_shape[0], in_shape[1], in_shape[2], in_shape[3]),
+            input_dtype=str(data["input_dtype"]),
+            output_shape=(out_shape[0], out_shape[1], out_shape[2], out_shape[3]),
+            output_dtype=str(data["output_dtype"]),
+            vmfb_filename=str(data.get("vmfb_filename", "model.vmfb")),
+            vmfb_bytes=int(data.get("vmfb_bytes", 0)),
+            entry_function=str(data.get("entry_function", "jit_infer.main")),
+            jax_version=str(data.get("jax_version", "")),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -698,6 +830,338 @@ def export_pjrt_bundle(
         stripped_ifrt_header_bytes=stripped_bytes,
         jax_version=jax.__version__,
         jaxlib_version=jaxlib_ver,
+    )
+    meta_json = json.dumps(metadata.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+    _atomic_write_bytes(out_dir / "metadata.json", meta_json)
+    return metadata
+
+
+def export_stablehlo_bundle(
+    model: nnx.Module,
+    output_dir: str | Path,
+    *,
+    height: int = 1024,
+    width: int = 1024,
+    batch_size: int = 1,
+    dtype: jnp.dtype | None = None,
+    platforms: Sequence[str] = _DEFAULT_EXPORT_PLATFORMS,
+    model_name: str = "custom",
+) -> StablehloBundleMetadata:
+    """Export raw portable StableHLO (VHLO bytecode) + ``metadata.json`` for native PJRT runtimes.
+
+    Unlike :func:`save_exported` (which wraps the artifact in a JAX FlatBuffers container), this
+    writes ``exported.mlir_module_serialized`` directly as ``model.vhlo`` so Python-free runtimes
+    can pass it straight into ``PJRT_Client_Compile`` across CPU, CUDA, and TPU plugins.
+
+    Args:
+        model: Flax NNX model (e.g., :class:`BiRefNet`) with weights embedded as constants.
+        output_dir: Destination directory for ``model.vhlo`` and ``metadata.json``.
+        height: Static input image height.
+        width: Static input image width.
+        batch_size: Static batch size (default ``1``).
+        dtype: Optional input dtype override.
+        platforms: Target lowering platforms (default ``("cpu", "cuda", "tpu")``).
+        model_name: Logical model identifier recorded in ``metadata.json``.
+
+    Returns:
+        :class:`StablehloBundleMetadata` describing the exported bundle.
+    """
+    platform_tuple = tuple(platforms)
+    resolved_dtype = _infer_model_dtype(model, dtype)
+    exported = export_stablehlo(
+        model,
+        height=height,
+        width=width,
+        batch_size=batch_size,
+        dtype=resolved_dtype,
+        platforms=platform_tuple,
+    )
+    if len(exported.out_avals) != 1:
+        msg = (
+            f"Expected a single output tensor from StableHLO graph, got {len(exported.out_avals)}."
+        )
+        raise ValueError(msg)
+    out_aval = exported.out_avals[0]
+    out_shape_raw = tuple(int(d) for d in out_aval.shape)
+    if len(out_shape_raw) != 4:
+        msg = f"Expected 4D NHWC output tensor, got shape {out_shape_raw}."
+        raise ValueError(msg)
+
+    bytecode = exported.mlir_module_serialized
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bytecode_filename = "model.vhlo"
+    _atomic_write_bytes(out_dir / bytecode_filename, bytecode)
+
+    metadata = StablehloBundleMetadata(
+        model_name=model_name,
+        platforms=platform_tuple,
+        input_shape=(batch_size, height, width, 3),
+        input_dtype=str(resolved_dtype),
+        output_shape=(out_shape_raw[0], out_shape_raw[1], out_shape_raw[2], out_shape_raw[3]),
+        output_dtype=str(jnp.dtype(out_aval.dtype)),
+        bytecode_filename=bytecode_filename,
+        bytecode_bytes=len(bytecode),
+        jax_version=jax.__version__,
+    )
+    meta_json = json.dumps(metadata.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+    _atomic_write_bytes(out_dir / "metadata.json", meta_json)
+    return metadata
+
+
+@contextmanager
+def _litert_export_context() -> Generator[None]:
+    """Adjust JAX tracing ops during LiteRT export for static-graph TFLite compatibility.
+
+    Two narrow adjustments keep the core model code untouched while ensuring clean lowering:
+    1. Unroll ``jax.lax.map`` into static stacked slices (avoids ``tfl.while`` +
+       ``tfl.dynamic_update_slice`` control flow during FlatBuffer serialization and GPU dispatch).
+    2. Lower ``(B, 1, 1, C) @ (C, O)`` 4D ``jnp.dot`` via channel-axis multiply-reduce to avoid
+       a rank-4 ``tfl.batch_matmul`` verifier rejection in ``litert-converter``.
+    """
+    orig_map = jax.lax.map
+    orig_dot = jnp.dot
+
+    def _unrolled_map(f: Any, xs: Any, *, batch_size: int | None = None) -> Any:
+        del batch_size
+        leaves = jax.tree.leaves(xs)
+        if not leaves:
+            return orig_map(f, xs)
+        n = int(leaves[0].shape[0])
+        outs = [f(jax.tree.map(lambda arr, idx=i: arr[idx], xs)) for i in range(n)]
+        return jax.tree.map(lambda *ys: jnp.stack(ys, axis=0), *outs)
+
+    def _litert_safe_dot(a: Any, b: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            not args
+            and not kwargs
+            and getattr(a, "ndim", 0) == 4
+            and getattr(b, "ndim", 0) == 2
+            and a.shape[1] == 1
+            and a.shape[2] == 1
+        ):
+            return jnp.sum(a[..., None] * b[None, None, None, :, :], axis=-2)
+        return orig_dot(a, b, *args, **kwargs)
+
+    jax.lax.map = cast("Any", _unrolled_map)
+    jnp.dot = cast("Any", _litert_safe_dot)
+    try:
+        yield
+    finally:
+        jax.lax.map = orig_map
+        jnp.dot = orig_dot
+
+
+def export_litert_bundle(
+    model: nnx.Module,
+    output_dir: str | Path,
+    *,
+    height: int = 512,
+    width: int = 512,
+    batch_size: int = 1,
+    dtype: jnp.dtype | None = None,
+    model_name: str = "custom",
+    signature_name: str = "serving_default",
+) -> LitertBundleMetadata:
+    """Export an NNX model directly from JAX StableHLO to a Google LiteRT (``.tflite``) bundle.
+
+    Lowers the model through ``jax.export`` StableHLO and converts the resulting MLIR directly
+    using ``litert-converter`` without TensorFlow or ``jax2tf``. Writes ``model.tflite`` and
+    ``metadata.json`` atomically into ``output_dir``.
+
+    Args:
+        model: Flax NNX model (e.g., :class:`BiRefNet`).
+        output_dir: Destination directory for ``model.tflite`` and ``metadata.json``.
+        height: Static input image height (default ``512`` for client/edge memory budgets).
+        width: Static input image width (default ``512``).
+        batch_size: Static batch size (default ``1``).
+        dtype: Optional input dtype override (defaults to ``float32`` if unspecified).
+        model_name: Logical model identifier recorded in ``metadata.json``.
+        signature_name: LiteRT flatbuffer signature name (default ``"serving_default"``).
+
+    Returns:
+        :class:`LitertBundleMetadata` describing the exported LiteRT bundle.
+
+    Raises:
+        ImportError: If the optional ``litert-converter`` package is not installed.
+    """
+    try:
+        converter_api_ext: Any = importlib.import_module("litert_converter.converter_api_ext")
+        mlir_ir: Any = importlib.import_module("litert_converter.mlir.ir")
+        mlir_pm: Any = importlib.import_module("litert_converter.mlir.passmanager")
+    except ModuleNotFoundError as exc:
+        msg = (
+            "LiteRT export requires the optional 'litert-converter' package. "
+            "Install it with `uv sync --extra litert` or run via "
+            "`uv run --with litert-converter birefnet-jax export --format litert ...`."
+        )
+        raise ImportError(msg) from exc
+
+    resolved_dtype = _infer_model_dtype(model, dtype)
+    with _litert_export_context():
+        exported = export_stablehlo(
+            model,
+            height=height,
+            width=width,
+            batch_size=batch_size,
+            dtype=resolved_dtype,
+            platforms=("cpu",),
+        )
+    if len(exported.out_avals) != 1:
+        msg = (
+            f"Expected a single output tensor from StableHLO graph, got {len(exported.out_avals)}."
+        )
+        raise ValueError(msg)
+    out_aval = exported.out_avals[0]
+    out_shape_raw = tuple(int(d) for d in out_aval.shape)
+    if len(out_shape_raw) != 4:
+        msg = f"Expected 4D NHWC output tensor, got shape {out_shape_raw}."
+        raise ValueError(msg)
+
+    stablehlo_asm = exported.mlir_module()
+    with mlir_ir.Context() as ctx:
+        converter_api_ext.prepare_mlir_context(ctx)
+        module = mlir_ir.Module.parse(stablehlo_asm)
+        converter_api_ext.set_signature(
+            module.operation,
+            signature_name,
+            ["image"],
+            ["logits"],
+        )
+        pm = mlir_pm.PassManager("builtin.module")
+        tfl_cfg = converter_api_ext.ConvertToTFLConfig()
+        converter_api_ext.run_convert_to_tfl_passes(module, pm, tfl_cfg)
+        flatbuffer_bytes = bytes(converter_api_ext.export_flatbuffer_to_bytes(module.operation))
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_filename = "model.tflite"
+    _atomic_write_bytes(out_dir / model_filename, flatbuffer_bytes)
+
+    metadata = LitertBundleMetadata(
+        model_name=model_name,
+        input_shape=(batch_size, height, width, 3),
+        input_dtype=str(resolved_dtype),
+        output_shape=(out_shape_raw[0], out_shape_raw[1], out_shape_raw[2], out_shape_raw[3]),
+        output_dtype=str(jnp.dtype(out_aval.dtype)),
+        model_filename=model_filename,
+        model_bytes=len(flatbuffer_bytes),
+        signature_name=signature_name,
+        jax_version=jax.__version__,
+    )
+    meta_json = json.dumps(metadata.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+    _atomic_write_bytes(out_dir / "metadata.json", meta_json)
+    return metadata
+
+
+def _extract_mlir_module_name(mlir_asm: str) -> str:
+    """Return the MLIR top-level module symbol name (defaulting to ``module``)."""
+    match = re.search(r"module\s+@([A-Za-z0-9_.$]+)", mlir_asm[:2048])
+    return match.group(1) if match is not None else "module"
+
+
+def export_iree_bundle(
+    model: nnx.Module,
+    output_dir: str | Path,
+    *,
+    height: int = 512,
+    width: int = 512,
+    batch_size: int = 1,
+    dtype: jnp.dtype | None = None,
+    target_backend: str = "llvm-cpu",
+    target_cpu: str = "host",
+    extra_args: Sequence[str] = (),
+    model_name: str = "custom",
+) -> IreeBundleMetadata:
+    """Compile a JAX StableHLO graph ahead-of-time into an IREE (``.vmfb``) bundle.
+
+    Exports portable StableHLO VHLO bytecode via :func:`export_stablehlo` and compiles it using
+    ``iree-base-compiler`` into a self-contained ``model.vmfb`` executable + ``metadata.json``
+    for Python-free execution via ``iree-runtime`` / Rust ``eerie`` (CPU, Vulkan, Metal, CUDA).
+
+    Args:
+        model: Flax NNX model (e.g., :class:`BiRefNet`).
+        output_dir: Destination directory for ``model.vmfb`` and ``metadata.json``.
+        height: Static input image height (default ``512``).
+        width: Static input image width (default ``512``).
+        batch_size: Static batch size (default ``1``).
+        dtype: Optional input dtype override.
+        target_backend: IREE HAL target backend (``"llvm-cpu"``, ``"vulkan-spirv"``,
+            ``"metal-spirv"``, or ``"cuda"``).
+        target_cpu: CPU microarchitecture for ``llvm-cpu`` (e.g. ``"host"`` or ``"generic"``).
+        extra_args: Additional flags forwarded to ``iree.compiler.compile_str``.
+        model_name: Logical model identifier recorded in ``metadata.json``.
+
+    Returns:
+        :class:`IreeBundleMetadata` describing the compiled bundle.
+
+    Raises:
+        ImportError: If the optional ``iree-base-compiler`` package is not installed.
+    """
+    try:
+        ireec: Any = importlib.import_module("iree.compiler")
+    except ModuleNotFoundError as exc:
+        msg = (
+            "IREE export requires the optional 'iree-base-compiler' package. "
+            "Install it with `uv sync --extra iree` or run via "
+            "`uv run --with iree-base-compiler==3.13.0 birefnet-jax export --format iree ...`."
+        )
+        raise ImportError(msg) from exc
+
+    resolved_dtype = _infer_model_dtype(model, dtype)
+    exported = export_stablehlo(
+        model,
+        height=height,
+        width=width,
+        batch_size=batch_size,
+        dtype=resolved_dtype,
+        platforms=("cpu",),
+    )
+    if len(exported.out_avals) != 1:
+        msg = (
+            f"Expected a single output tensor from StableHLO graph, got {len(exported.out_avals)}."
+        )
+        raise ValueError(msg)
+    out_aval = exported.out_avals[0]
+    out_shape_raw = tuple(int(d) for d in out_aval.shape)
+    if len(out_shape_raw) != 4:
+        msg = f"Expected 4D NHWC output tensor, got shape {out_shape_raw}."
+        raise ValueError(msg)
+
+    module_name = _extract_mlir_module_name(exported.mlir_module())
+    entry_function = f"{module_name}.main"
+
+    compiler_args = list(extra_args)
+    if target_backend == "llvm-cpu" and not any(
+        arg.startswith("--iree-llvmcpu-target-cpu") for arg in compiler_args
+    ):
+        compiler_args.append(f"--iree-llvmcpu-target-cpu={target_cpu}")
+
+    vmfb_bytes = bytes(
+        ireec.compile_str(
+            exported.mlir_module_serialized,
+            target_backends=[target_backend],
+            input_type="stablehlo",
+            extra_args=compiler_args,
+        )
+    )
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vmfb_filename = "model.vmfb"
+    _atomic_write_bytes(out_dir / vmfb_filename, vmfb_bytes)
+
+    metadata = IreeBundleMetadata(
+        model_name=model_name,
+        target_backend=target_backend,
+        input_shape=(batch_size, height, width, 3),
+        input_dtype=str(resolved_dtype),
+        output_shape=(out_shape_raw[0], out_shape_raw[1], out_shape_raw[2], out_shape_raw[3]),
+        output_dtype=str(jnp.dtype(out_aval.dtype)),
+        vmfb_filename=vmfb_filename,
+        vmfb_bytes=len(vmfb_bytes),
+        entry_function=entry_function,
+        jax_version=jax.__version__,
     )
     meta_json = json.dumps(metadata.to_dict(), indent=2, sort_keys=True).encode("utf-8")
     _atomic_write_bytes(out_dir / "metadata.json", meta_json)

@@ -1,0 +1,21 @@
+[package]
+name = "birefnet-core"
+description = "Pure-Rust preprocessing, postprocessing, and bundle metadata for Python-free BiRefNet-JAX inference."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+half.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

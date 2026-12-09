@@ -1,0 +1,14 @@
+doc-valid-idents = [
+    "BiRefNet",
+    "FlatBuffer",
+    "IREE",
+    "ImageNet",
+    "LiteRT",
+    "OpenXLA",
+    "PyTorch",
+    "StableHLO",
+    "TensorStore",
+    "WebGPU",
+    "XNNPACK",
+    "..",
+]

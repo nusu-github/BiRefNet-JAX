@@ -1,0 +1,27 @@
+[package]
+name = "birefnet-client"
+description = "Python-free BiRefNet-JAX on-device client inference over Google LiteRT (XNNPACK CPU / ML Drift GPU)."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "birefnet-client"
+path = "src/main.rs"
+
+[dependencies]
+birefnet-core.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+image.workspace = true
+litert.workspace = true
+litert-sys.workspace = true
+mimalloc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
