@@ -99,8 +99,17 @@ def train_birefnet(
     )
 
     loss_history: list[tuple[int, float]] = []
+    pending_losses: list[tuple[int, jax.Array]] = []
     eval_history: list[tuple[int, SegmentationMetrics]] = []
     last_ckpt_step: int | None = None
+
+    def _flush_pending_losses() -> None:
+        if not pending_losses:
+            return
+        steps_batch = [s for s, _ in pending_losses]
+        host_vals = jax.device_get([arr for _, arr in pending_losses])
+        loss_history.extend((s, float(v)) for s, v in zip(steps_batch, host_vals, strict=True))
+        pending_losses.clear()
 
     with ExitStack() as stack:
         checkpointer = stack.enter_context(TrainingCheckpointer(config.checkpoint))
@@ -108,13 +117,31 @@ def train_birefnet(
             restored_step = checkpointer.restore(state, data_iter=train_iter)
             last_ckpt_step = restored_step
 
-        if trace_dir is not None:
+        start_step = state.step
+        total_run_steps = config.num_steps - start_step
+        trace_path: Path | None = None
+        trace_start_step: int | None = None
+        trace_active = False
+        if trace_dir is not None and total_run_steps > 0:
             trace_path = Path(trace_dir)
             trace_path.mkdir(parents=True, exist_ok=True)
-            stack.enter_context(jax.profiler.trace(str(trace_path)))
+            # Run at least 1 untimed JIT compilation + warmup step before XProf capture
+            # whenever >= 2 steps execute, so traces reflect steady-state execution.
+            trace_start_step = (start_step + 2) if total_run_steps >= 2 else (start_step + 1)
 
-        start_step = state.step
+        last_loss_arr: jax.Array | None = None
         for step in range(start_step + 1, config.num_steps + 1):
+            if (
+                trace_path is not None
+                and not trace_active
+                and trace_start_step is not None
+                and step == trace_start_step
+            ):
+                if last_loss_arr is not None:
+                    jax.block_until_ready(last_loss_arr)
+                stack.enter_context(jax.profiler.trace(str(trace_path)))
+                trace_active = True
+
             with jax.profiler.StepTraceAnnotation("train", step_num=step):
                 try:
                     raw_batch = next(train_iter)
@@ -148,8 +175,11 @@ def train_birefnet(
                 )
                 state.ema_state = next_ema
                 state.step = step
-                loss_val = float(metrics.total_loss)
-                loss_history.append((step, loss_val))
+                last_loss_arr = metrics.total_loss
+                pending_losses.append((step, metrics.total_loss))
+
+                if config.log_interval_steps > 0 and step % config.log_interval_steps == 0:
+                    _flush_pending_losses()
 
             if step_callback is not None:
                 step_callback(step, metrics)
@@ -173,6 +203,9 @@ def train_birefnet(
             ):
                 last_ckpt_step = step
 
+        # Coalesced flush also blocks until all pending device kernels complete before
+        # any active jax.profiler.trace context exits.
+        _flush_pending_losses()
         checkpointer.wait_until_finished()
 
     return TrainResult(

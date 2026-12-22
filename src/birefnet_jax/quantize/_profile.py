@@ -55,6 +55,7 @@ class BenchmarkResult:
     input_shape: tuple[int, ...]
     dtype: str
     device: str
+    compile_ms: float = 0.0
 
 
 def benchmark_model(
@@ -66,8 +67,11 @@ def benchmark_model(
 ) -> BenchmarkResult:
     """Benchmark JIT-compiled eval-mode latency and throughput of an NNX model.
 
-    Synchronizes accelerator execution via ``jax.block_until_ready`` on every warmup and timed
-    iteration.
+    Follows the 5 JAX microbenchmarking invariants: pre-places ``sample_input`` on the target
+    device before timing, isolates first-call XLA compilation + execution into ``compile_ms``,
+    stabilizes clocks with untimed warmup iterations, annotates timed runs with
+    ``jax.profiler.StepTraceAnnotation``, and synchronizes every iteration via
+    ``jax.block_until_ready``.
 
     Args:
         model: Flax NNX model to benchmark.
@@ -76,7 +80,8 @@ def benchmark_model(
         runs: Number of timed iterations (``>= 1``).
 
     Returns:
-        :class:`BenchmarkResult` containing millisecond latency percentiles and FPS throughput.
+        :class:`BenchmarkResult` containing millisecond latency percentiles, ``compile_ms``,
+        and FPS throughput.
     """
     if warmup < 1:
         msg = f"warmup must be >= 1, got {warmup}."
@@ -84,6 +89,10 @@ def benchmark_model(
     if runs < 1:
         msg = f"runs must be >= 1, got {runs}."
         raise ValueError(msg)
+
+    device = jax.devices()[0]
+    placed_input = jax.device_put(sample_input)
+    jax.block_until_ready(placed_input)
 
     is_birefnet = isinstance(model, BiRefNet)
     graphdef, state = prepare_eval_state(model)
@@ -96,24 +105,28 @@ def benchmark_model(
             return out.preds[-1]
         return out
 
-    for _ in range(warmup):
-        jax.block_until_ready(step(state, sample_input))
+    t_compile = time.perf_counter()
+    jax.block_until_ready(step(state, placed_input))
+    compile_ms = (time.perf_counter() - t_compile) * 1000.0
+
+    for _ in range(warmup - 1):
+        jax.block_until_ready(step(state, placed_input))
 
     latencies_ms: list[float] = []
-    for _ in range(runs):
+    for run_idx in range(runs):
         t0 = time.perf_counter()
-        out = step(state, sample_input)
-        jax.block_until_ready(out)
+        with jax.profiler.StepTraceAnnotation("benchmark", step_num=run_idx):
+            out = step(state, placed_input)
+            jax.block_until_ready(out)
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
     mean_ms = statistics.fmean(latencies_ms)
     median_ms = statistics.median(latencies_ms)
     min_ms = min(latencies_ms)
     max_ms = max(latencies_ms)
-    batch_size = sample_input.shape[0] if sample_input.ndim > 0 else 1
+    batch_size = placed_input.shape[0] if placed_input.ndim > 0 else 1
     fps = float(batch_size) / (mean_ms / 1000.0) if mean_ms > 0.0 else float("inf")
 
-    device = jax.devices()[0]
     return BenchmarkResult(
         warmup_runs=warmup,
         timed_runs=runs,
@@ -122,9 +135,10 @@ def benchmark_model(
         min_ms=min_ms,
         max_ms=max_ms,
         throughput_fps=fps,
-        input_shape=tuple(sample_input.shape),
-        dtype=str(sample_input.dtype),
+        input_shape=tuple(placed_input.shape),
+        dtype=str(placed_input.dtype),
         device=f"{device.platform}:{device.device_kind}",
+        compile_ms=compile_ms,
     )
 
 

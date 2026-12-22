@@ -29,12 +29,18 @@ def init_ema_state(model: nnx.Module) -> nnx.State:
 
 
 def effective_ema_decay(config: EMAConfig, step: jax.Array | int) -> jax.Array:
-    """Compute effective EMA decay at ``step``, applying optional warmup ramp."""
+    """Compute effective EMA decay at ``step``, applying optional warmup ramp.
+
+    When ``config.warmup_steps > 0``, ramps effective decay via
+    ``min(decay, (1 + step) / (warmup_steps + step))`` (matching standard ``timm`` /
+    TensorFlow EMA warmup semantics; ``warmup_steps=10`` yields ``(1 + step) / (10 + step)``).
+    """
     target = jnp.asarray(config.decay, dtype=jnp.float32)
     if config.warmup_steps <= 0:
         return target
     step_f = jnp.asarray(step, dtype=jnp.float32)
-    ramp = (1.0 + step_f) / (10.0 + step_f)
+    warmup_f = jnp.asarray(float(config.warmup_steps), dtype=jnp.float32)
+    ramp = (1.0 + step_f) / (warmup_f + step_f)
     return jnp.minimum(target, ramp)
 
 

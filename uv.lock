@@ -274,11 +274,19 @@ wheels = [
 ]
 
 [[package]]
+name = "beartype"
+version = "0.23.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/34/c0cfdaee9c796c8381439fed0fcab62810753b8b0adb1ec88fa7f41eaa5d/beartype-0.23.1.tar.gz", hash = "sha256:8b805f246b32931c74f2b321ea0939fe5bb2ff43c12a3eff19cc4c854b832e1d", size = 1993714, upload-time = "2026-10-11T05:36:55.251Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1c/cb/2f6aa982e2860c1156830db3da7f823b71784ed7d533ca289ea9b6c6347a/beartype-0.23.1-py3-none-any.whl", hash = "sha256:4461b4dc57e3fdd6c8a8464b22cf118002eea107c33e9fef651c69068ab3cce3", size = 1582101, upload-time = "2026-10-11T05:36:52.431Z" },
+]
+
+[[package]]
 name = "birefnet-jax"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "chex" },
     { name = "etils", extra = ["epath"] },
     { name = "flatbuffers" },
     { name = "flax" },
@@ -318,6 +326,8 @@ tpu = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "beartype" },
+    { name = "chex" },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "ruff" },
@@ -332,26 +342,25 @@ reference = [
 
 [package.metadata]
 requires-dist = [
-    { name = "chex", specifier = ">=0.1.90" },
     { name = "etils", extras = ["epath"], specifier = ">=1.10.0" },
     { name = "flatbuffers", specifier = ">=24.3.25" },
-    { name = "flax", specifier = ">=0.12.0" },
-    { name = "grain", specifier = ">=0.2.15" },
+    { name = "flax", specifier = ">=0.12.12" },
+    { name = "grain", specifier = ">=0.2.19" },
     { name = "iree-base-compiler", marker = "extra == 'iree'", specifier = "==3.13.0" },
-    { name = "jax", specifier = ">=0.12.0" },
-    { name = "jax", extras = ["cpu"], marker = "extra == 'cpu'", specifier = ">=0.12.0" },
-    { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = ">=0.12.0" },
-    { name = "jax", extras = ["cuda13"], marker = "extra == 'cuda13'", specifier = ">=0.12.0" },
-    { name = "jax", extras = ["tpu"], marker = "extra == 'tpu'", specifier = ">=0.12.0" },
-    { name = "jaxtyping", specifier = ">=0.3.0" },
+    { name = "jax", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jax", extras = ["cpu"], marker = "extra == 'cpu'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jax", extras = ["cuda13"], marker = "extra == 'cuda13'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jax", extras = ["tpu"], marker = "extra == 'tpu'", specifier = ">=0.12.1,<0.12.2" },
+    { name = "jaxtyping", specifier = ">=0.3.11" },
     { name = "litert-converter", marker = "extra == 'litert'", specifier = ">=0.6.0" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "opencv-python-headless", specifier = ">=4.10.0" },
-    { name = "optax", specifier = ">=0.2.8" },
-    { name = "orbax-checkpoint", specifier = ">=0.12.0" },
+    { name = "optax", specifier = ">=0.2.9" },
+    { name = "orbax-checkpoint", specifier = ">=0.12.13" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "pyyaml", specifier = ">=6.0.0" },
-    { name = "qwix", specifier = ">=0.1.8" },
+    { name = "qwix", specifier = ">=0.1.10" },
     { name = "safetensors", specifier = ">=0.5.0" },
     { name = "scipy", specifier = ">=1.14.0" },
 ]
@@ -359,9 +368,11 @@ provides-extras = ["cuda13", "cuda12", "tpu", "cpu", "litert", "iree"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "beartype", specifier = ">=0.23.0" },
+    { name = "chex", specifier = ">=0.1.90" },
     { name = "pyrefly", specifier = ">=1.5.0" },
     { name = "pytest", specifier = ">=8.0.0" },
-    { name = "ruff", specifier = ">=0.8.0" },
+    { name = "ruff", specifier = ">=0.17.0" },
 ]
 reference = [
     { name = "timm", specifier = ">=1.0.0" },
@@ -1500,15 +1511,15 @@ wheels = [
 
 [[package]]
 name = "libtpu"
-version = "0.0.53.2"
+version = "0.0.53.3"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c0/3d/8251f4668ed0ebfc38800eb65ad110afdcd13517d36bf8d09ff8c5278284/libtpu-0.0.53.2-cp312-cp312-manylinux_2_31_x86_64.whl", hash = "sha256:2c53eff0554be3a82f812c15ff321e189beb930987f81264af1f1fbe04feb541", size = 136291917, upload-time = "2026-11-26T15:40:42.922Z" },
-    { url = "https://files.pythonhosted.org/packages/b9/b7/a828c81ef1707e1e7f15097c885b0f2baaf51df7b098054c8d1055487dd8/libtpu-0.0.53.2-cp313-cp313-manylinux_2_31_x86_64.whl", hash = "sha256:485552e80eddbfa945dd31a4008c5453e3d733189f57e67ece7a2d27bedc123d", size = 136292606, upload-time = "2026-11-26T15:40:25.094Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/6b/078c9b3ea8611efe06cf8997b13dcf5407caae59897728255ac5f715ce55/libtpu-0.0.53.2-cp314-cp314-manylinux_2_31_x86_64.whl", hash = "sha256:8a6f9589079d2b1d4d1b35af9da2aaa4c93b7e144f338b8ef0f469bdd340b12b", size = 136292624, upload-time = "2026-11-26T15:40:34.179Z" },
-    { url = "https://files.pythonhosted.org/packages/25/8d/34f5c088fa06c371563cb6532b37349b159c2db1ccb3c56f750a6caaf879/libtpu-0.0.53.2-cp314-cp314t-manylinux_2_31_x86_64.whl", hash = "sha256:00bbf4bcc0f9a648f824deedb4b7745fd2581a0d5483b2dab13f7c4ed6edc463", size = 136292941, upload-time = "2026-11-26T15:40:04.131Z" },
-    { url = "https://files.pythonhosted.org/packages/1f/3e/29bff3077578ba91997e1fa4dde9d05b7c67a5507e067a655927e766aac5/libtpu-0.0.53.2-cp315-cp315-manylinux_2_31_x86_64.whl", hash = "sha256:44a1d2c532e57cd6431a1d30cb54c24cd3b9f32d785eb894c2ccaa61b792f379", size = 136292641, upload-time = "2026-11-26T15:40:18.468Z" },
-    { url = "https://files.pythonhosted.org/packages/a4/b4/e277bf1d0fd615091866e0fd30bf9b61ce1058a7e62112ac57b9fed48f05/libtpu-0.0.53.2-cp315-cp315t-manylinux_2_31_x86_64.whl", hash = "sha256:9e1a96c41d68f768bf903775d71986a5fcb44139bf4b8d1155c2e222e6f03d70", size = 136292843, upload-time = "2026-11-26T15:39:56.725Z" },
+    { url = "https://files.pythonhosted.org/packages/73/c0/89a8f2c586c5b7d3bac02115783ceff0258ca45f5724369403ccd4a45242/libtpu-0.0.53.3-cp312-cp312-manylinux_2_31_x86_64.whl", hash = "sha256:5f509cb6fbf3b3dfa06006f9c6b544fd8f26d6dc6f7e05cf93a3e434310a7601", size = 136292048, upload-time = "2026-12-09T04:47:36.493Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/81/c456207af6fb5ee6f587624a3effa6b045c548b4245a40af30d7d9a6099f/libtpu-0.0.53.3-cp313-cp313-manylinux_2_31_x86_64.whl", hash = "sha256:bfe3f4b25f215a5c9eea813842cb7cd8cf98b6ea3f2c10dbf038944353cba991", size = 136292737, upload-time = "2026-12-09T04:47:16.684Z" },
+    { url = "https://files.pythonhosted.org/packages/38/c3/a227c6b98780f048e893a2935c45c3c3f265487b74a0ee4f56d1aeefdb8c/libtpu-0.0.53.3-cp314-cp314-manylinux_2_31_x86_64.whl", hash = "sha256:36ec9bdb0ee6fbf0f5c6c3f6fd2782970c7e93b310d904bbfe60b4f490365e1c", size = 136292754, upload-time = "2026-12-09T04:47:49.427Z" },
+    { url = "https://files.pythonhosted.org/packages/49/21/551014560552dc6156fd993dd0493305bc6f4c9c12cf10a2a0ba9fb76b24/libtpu-0.0.53.3-cp314-cp314t-manylinux_2_31_x86_64.whl", hash = "sha256:889fa0c3cbf9ced62bfd88ed32e029584510bb7f01cd2690d3a05d6f4e8706fb", size = 136293074, upload-time = "2026-12-09T04:47:23.873Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/dd/f0f85ce6a724b46259fc6d7cf982e593da260c2c07eaf1b8d98a96f1aa20/libtpu-0.0.53.3-cp315-cp315-manylinux_2_31_x86_64.whl", hash = "sha256:bc106698fca75085b5730edc2d43a89678d1bdc4e3399aaed06344991e23f6cf", size = 136292772, upload-time = "2026-12-09T04:47:30.056Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/dd/2ea51434f3422761c2a16278fbdf6592c00ef79ecb4cbdc8e4964f18b2cb/libtpu-0.0.53.3-cp315-cp315t-manylinux_2_31_x86_64.whl", hash = "sha256:a544cc51fdb089c01a7b92cb2d08b223097494921a27abe9366ce624d6c051bb", size = 136292974, upload-time = "2026-12-09T04:47:10.043Z" },
 ]
 
 [[package]]

@@ -130,7 +130,7 @@ def create_data_parallel_sharding(
 
     Works uniformly on single-GPU setups, multi-GPU nodes, multi-host TPU/GPU pods,
     and simulated multi-device CPU environments
-    (``XLA_FLAGS=--xla_force_host_platform_device_count=N``).
+    (``jax.config.update("jax_num_cpu_devices", N)`` or ``JAX_NUM_CPU_DEVICES=N``).
 
     Args:
         devices: Optional explicit device sequence; defaults to ``jax.devices()``.

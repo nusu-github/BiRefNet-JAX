@@ -295,9 +295,10 @@ def _gather_to_windows_fwd(
 
 def _gather_to_windows_bwd(
     rev_idx: jax.Array,
-    ct: jax.Array,
+    ct: jax.typing.ArrayLike,
 ) -> tuple[jax.Array, None, None, None]:
-    return ct[:, rev_idx, :], None, None, None
+    ct_arr = jnp.asarray(ct)
+    return ct_arr[:, rev_idx, :], None, None, None
 
 
 _gather_to_windows_impl.defvjp(_gather_to_windows_fwd, _gather_to_windows_bwd)
@@ -334,10 +335,11 @@ def _gather_from_windows_fwd(
 
 def _gather_from_windows_bwd(
     res: tuple[jax.Array, jax.Array | None],
-    ct: jax.Array,
+    ct: jax.typing.ArrayLike,
 ) -> tuple[jax.Array, None, None, None]:
     fwd_idx, fwd_valid = res
-    dwin = ct[:, fwd_idx, :]
+    ct_arr = jnp.asarray(ct)
+    dwin = ct_arr[:, fwd_idx, :]
     if fwd_valid is not None:
         dwin = jnp.where(fwd_valid[None, :, None], dwin, jnp.asarray(0.0, dtype=dwin.dtype))
     return dwin, None, None, None

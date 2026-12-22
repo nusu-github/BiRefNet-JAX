@@ -260,6 +260,29 @@ def test_qat_model_supports_value_and_grad() -> None:
     assert all(bool(jnp.all(jnp.isfinite(g))) for g in grad_leaves)
     assert any(float(jnp.linalg.norm(g)) > 0.0 for g in grad_leaves)
 
+    # Training-only Stochastic Rounding (INT8 + FP8) varies stochastically during training and
+    # reverts to exact deterministic RTN when disabled for evaluation.
+    for recipe in (
+        QuantRecipe.w8a8_int8(fold_bn=False),
+        QuantRecipe.w8a8_fp8(fold_bn=False),
+    ):
+        q_rtn = qat_model(model, recipe, sample, stochastic_rounding=False)
+        q_sr = qat_model(model, recipe, sample, stochastic_rounding=True, seed=17)
+
+        sr_loss, sr_grads = nnx.value_and_grad(loss_fn)(q_sr)
+        assert bool(jnp.isfinite(sr_loss))
+        assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(sr_grads))
+
+        out_sr_1 = np.asarray(q_sr(sample))
+        out_sr_2 = np.asarray(q_sr(sample))
+        assert not np.array_equal(out_sr_1, out_sr_2)
+
+        q_sr.set_attributes(birefnet_sr_enabled=False)
+        out_eval_1 = np.asarray(q_sr(sample))
+        out_eval_2 = np.asarray(q_sr(sample))
+        np.testing.assert_array_equal(out_eval_1, out_eval_2)
+        np.testing.assert_array_equal(out_eval_1, np.asarray(q_rtn(sample)))
+
 
 def test_stablehlo_orbax_and_pjrt_bundle_export_roundtrip_including_4bit(tmp_path: Path) -> None:
     fp_model = _make_tiny_birefnet(seed=3)
@@ -454,8 +477,9 @@ def test_compilation_cache_benchmark_and_xprof_trace(
     model = _TinyConvNet(rngs=nnx.Rngs(11))
     sample = jnp.ones((2, 16, 16, 3), dtype=jnp.float32)
 
-    bench = benchmark_model(model, sample, warmup=1, runs=3)
+    bench = benchmark_model(model, sample, warmup=2, runs=3)
     assert isinstance(bench, BenchmarkResult)
+    assert bench.compile_ms > 0.0
     assert bench.min_ms > 0.0
     assert bench.min_ms <= bench.median_ms <= bench.max_ms
     assert bench.throughput_fps > 0.0

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from typing import TYPE_CHECKING
 
+import chex
 import grain
 import jax
 import jax.numpy as jnp
@@ -20,7 +18,12 @@ from orbax.checkpoint.experimental import v1 as ocp_v1
 from birefnet_jax.backbones import SwinConfig
 from birefnet_jax.data import AugmentConfig, SegmentationDatasetConfig, build_segmentation_dataset
 from birefnet_jax.losses import PixLossConfig
-from birefnet_jax.models import BackboneName, BiRefNetConfig, DecoderAttentionType
+from birefnet_jax.models import (
+    BackboneName,
+    BiRefNetConfig,
+    DecoderAttentionType,
+    MultiScaleInputMode,
+)
 from birefnet_jax.training import (
     BiRefNetTrainConfig,
     CheckpointConfig,
@@ -35,6 +38,7 @@ from birefnet_jax.training import (
     effective_ema_decay,
     ema_model,
     evaluate_birefnet,
+    evaluate_birefnet_step,
     load_train_config,
     resolve_finetune_loss_config,
     train_birefnet,
@@ -314,7 +318,15 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(
         seed=19,
     )
 
-    result = train_birefnet(train_cfg, train_source=source, val_source=source)
+    two_dev_mesh = create_data_parallel_sharding(
+        devices=jax.devices()[: min(2, len(jax.devices()))]
+    )
+    result = train_birefnet(
+        train_cfg,
+        train_source=source,
+        val_source=source,
+        sharding=two_dev_mesh,
+    )
     assert result.final_step == 2
     assert result.last_checkpoint_step == 2
     assert len(result.loss_history) == 2
@@ -328,7 +340,8 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(
             ema=train_cfg.ema,
             num_steps=train_cfg.num_steps,
             seed=999,
-        )
+        ),
+        sharding=two_dev_mesh,
     )
     fresh_iter = iter(build_segmentation_dataset(data_cfg, source=source))
     assert isinstance(GrainIteratorCheckpointable(fresh_iter), ocp_v1.StatefulCheckpointable)
@@ -387,33 +400,45 @@ def test_orbax_composite_checkpoint_save_and_deterministic_resume(
         eval_interval_steps=0,
         seed=19,
     )
-    resumed = train_birefnet(resume_cfg, train_source=source)
+    resumed = train_birefnet(resume_cfg, train_source=source, sharding=two_dev_mesh)
     assert resumed.final_step == 4
     assert [s for s, _ in resumed.loss_history] == [3, 4]
 
 
-def test_data_parallel_mesh_single_gpu_and_two_device_cpu_spmd() -> None:
-    mesh = create_data_parallel_sharding()
-    assert mesh.num_devices >= 1
-    assert mesh.is_explicit is True
-    assert mesh.mesh.axis_types == (AxisType.Explicit,)
+def test_data_parallel_mesh_1_vs_n_device_explicit_spmd_numerical_parity() -> None:
+    all_devs = jax.devices()
+    assert len(all_devs) >= 2, "Expected virtual multi-CPU topology via jax_num_cpu_devices"
 
-    auto_mesh = create_data_parallel_sharding(explicit=False)
+    mesh_n = create_data_parallel_sharding(devices=all_devs)
+    mesh_1 = create_data_parallel_sharding(devices=all_devs[:1])
+    assert mesh_n.num_devices == len(all_devs)
+    assert mesh_n.is_explicit is True
+    assert mesh_n.mesh.axis_types == (AxisType.Explicit,)
+
+    auto_mesh = create_data_parallel_sharding(devices=all_devs[:2], explicit=False)
     assert auto_mesh.is_explicit is False
     assert auto_mesh.mesh.axis_types == (AxisType.Auto,)
 
-    batch = {
-        "image": np.zeros((mesh.num_devices * 2, 16, 16, 3), dtype=np.float32),
-        "mask": np.zeros((mesh.num_devices * 2, 16, 16, 1), dtype=np.float32),
+    global_bs = mesh_n.num_devices
+    raw_images, raw_masks = _synthetic_batch(batch_size=global_bs, size=64)
+    # Vary each sample across the batch so cross-device reductions are non-trivial.
+    scales = jnp.linspace(0.7, 1.3, global_bs, dtype=jnp.float32)[:, None, None, None]
+    batch_np = {
+        "image": np.asarray(raw_images * scales),
+        "mask": np.asarray(raw_masks),
     }
-    sharded = mesh.shard_batch(batch)
-    assert sharded["image"].shape == (mesh.num_devices * 2, 16, 16, 3)
-    assert jax.typeof(sharded["image"]).sharding.spec == PartitionSpec("data", None, None, None)
-    assert jax.typeof(sharded["image"]).sharding.mesh.axis_types == (AxisType.Explicit,)
 
-    local_sharded = mesh.shard_process_local_batch(
+    sharded_n = mesh_n.shard_batch(batch_np)
+    sharded_1 = mesh_1.shard_batch(batch_np)
+    assert sharded_n["image"].shape == (global_bs, 64, 64, 3)
+    assert jax.typeof(sharded_n["image"]).sharding.spec == PartitionSpec("data", None, None, None)
+    assert jax.typeof(sharded_n["image"]).sharding.mesh.axis_types == (AxisType.Explicit,)
+    assert len(sharded_n["image"].addressable_shards) == mesh_n.num_devices
+    assert all(s.data.shape == (1, 64, 64, 3) for s in sharded_n["image"].addressable_shards)
+
+    local_sharded = mesh_n.shard_process_local_batch(
         {
-            "image": batch["image"],
+            "image": batch_np["image"],
             "weight": np.asarray(1.0, dtype=np.float32),
         }
     )
@@ -422,80 +447,192 @@ def test_data_parallel_mesh_single_gpu_and_two_device_cpu_spmd() -> None:
     )
     assert jax.typeof(local_sharded["weight"]).sharding.spec == PartitionSpec()
 
-    # Verify Explicit Sharding SPMD training + evaluation on 2 simulated CPU devices.
-    env = os.environ.copy()
-    env["JAX_PLATFORMS"] = "cpu"
-    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
-    code = """
-import jax
-import jax.numpy as jnp
-import numpy as np
-from jax.sharding import AxisType, PartitionSpec
-from birefnet_jax.backbones import SwinConfig
-from birefnet_jax.losses import PixLossConfig
-from birefnet_jax.models import BackboneName, BiRefNetConfig, DecoderAttentionType
-from birefnet_jax.training import (
-    BiRefNetTrainConfig,
-    EMAConfig,
-    OptimizerConfig,
-    birefnet_train_step,
-    create_data_parallel_sharding,
-    create_train_state,
-    evaluate_birefnet_step,
-)
-
-m = create_data_parallel_sharding()
-assert m.num_devices == 2
-assert m.is_explicit is True
-assert m.mesh.axis_types == (AxisType.Explicit,)
-
-cfg = BiRefNetTrainConfig(
-    model=BiRefNetConfig(
+    fast_spmd_model = BiRefNetConfig(
         backbone=BackboneName.SWIN_V1_T,
         backbone_config=SwinConfig(
             embed_dim=16,
-            depths=(2, 2, 2, 2),
-            num_heads=(2, 2, 4, 8),
+            depths=(1, 1, 1, 1),
+            num_heads=(2, 2, 4, 4),
             window_size=4,
             mlp_ratio=2.0,
             drop_path_rate=0.0,
         ),
+        mul_scl_ipt=MultiScaleInputMode.NONE,
+        cxt_num=0,
         dec_att=DecoderAttentionType.NONE,
-    ),
-    loss=PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
-    optimizer=OptimizerConfig(learning_rate=1e-3),
-    ema=EMAConfig(enabled=True, decay=0.9),
-    num_steps=2,
-)
-state = create_train_state(cfg, sharding=m)
-batch = m.shard_batch({
-    "image": np.ones((4, 64, 64, 3), dtype=np.float32),
-    "mask": np.ones((4, 64, 64, 1), dtype=np.float32),
-})
-assert jax.typeof(batch["image"]).sharding.spec == PartitionSpec("data", None, None, None)
-assert jax.typeof(batch["image"]).sharding.mesh.axis_types == (AxisType.Explicit,)
-shards = batch["image"].addressable_shards
-assert len(shards) == 2
-assert all(s.data.shape == (2, 64, 64, 3) for s in shards)
+    )
+    cfg = BiRefNetTrainConfig(
+        model=fast_spmd_model,
+        loss=PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
+        optimizer=OptimizerConfig(
+            learning_rate=2e-3,
+            eps=1e-5,
+            schedule=LRScheduleType.CONSTANT,
+            grad_clip_norm=5.0,
+        ),
+        ema=EMAConfig(enabled=True, decay=0.9),
+        num_steps=3,
+        seed=31,
+    )
+    state_1 = create_train_state(cfg, sharding=mesh_1)
+    state_n = create_train_state(cfg, sharding=mesh_n)
 
-metrics, next_ema = birefnet_train_step(
-    state.model,
-    state.optimizer,
-    state.ema_state,
-    batch["image"],
-    batch["mask"],
-    loss_config=cfg.loss,
-    ema_decay=jnp.asarray(0.9, dtype=jnp.float32),
-)
-assert bool(jnp.isfinite(metrics.total_loss))
-assert next_ema is not None
+    for step in range(1, 4):
+        decay = effective_ema_decay(cfg.ema, step)
+        m1, state_1.ema_state = birefnet_train_step(
+            state_1.model,
+            state_1.optimizer,
+            state_1.ema_state,
+            sharded_1["image"],
+            sharded_1["mask"],
+            loss_config=cfg.loss,
+            ema_decay=decay,
+        )
+        mn, state_n.ema_state = birefnet_train_step(
+            state_n.model,
+            state_n.optimizer,
+            state_n.ema_state,
+            sharded_n["image"],
+            sharded_n["mask"],
+            loss_config=cfg.loss,
+            ema_decay=decay,
+        )
+        np.testing.assert_allclose(float(mn.total_loss), float(m1.total_loss), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(float(mn.grad_norm), float(m1.grad_norm), rtol=1e-4, atol=1e-4)
 
-probs = evaluate_birefnet_step(state.model, batch["image"])
-assert probs.shape == (4, 64, 64, 1)
-assert jax.typeof(probs).sharding.spec == PartitionSpec("data", None, None, None)
-"""
-    proc = subprocess.run([sys.executable, "-c", code], env=env, check=False, capture_output=True)
-    assert proc.returncode == 0, proc.stderr.decode()
+    for p1, pn in zip(
+        jax.tree.leaves(nnx.state(state_1.model, (nnx.Param, nnx.BatchStat))),
+        jax.tree.leaves(nnx.state(state_n.model, (nnx.Param, nnx.BatchStat))),
+        strict=True,
+    ):
+        np.testing.assert_allclose(np.asarray(pn), np.asarray(p1), rtol=1e-4, atol=1e-4)
+
+    assert state_1.ema_state is not None
+    assert state_n.ema_state is not None
+    for e1, en in zip(
+        jax.tree.leaves(state_1.ema_state),
+        jax.tree.leaves(state_n.ema_state),
+        strict=True,
+    ):
+        np.testing.assert_allclose(np.asarray(en), np.asarray(e1), rtol=1e-4, atol=1e-4)
+
+    probs_1 = evaluate_birefnet_step(state_1.model, sharded_1["image"])
+    probs_n = evaluate_birefnet_step(state_n.model, sharded_n["image"])
+    assert probs_n.shape == (global_bs, 64, 64, 1)
+    assert jax.typeof(probs_n).sharding.spec == PartitionSpec("data", None, None, None)
+    np.testing.assert_allclose(np.asarray(probs_n), np.asarray(probs_1), rtol=1e-4, atol=1e-5)
+
+
+def test_cross_mesh_resharded_orbax_checkpoint_resume_parity(tmp_path: Path) -> None:
+    all_devs = jax.devices()
+    if len(all_devs) < 4:
+        pytest.skip("Requires >= 4 virtual CPU devices for 2->4 mesh resharding test.")
+
+    mesh_2 = create_data_parallel_sharding(devices=all_devs[:2])
+    mesh_4 = create_data_parallel_sharding(devices=all_devs[:4])
+
+    source = _SyntheticSegSource(count=16, size=64)
+    data_cfg = SegmentationDatasetConfig(
+        image_dir=tmp_path,
+        mask_dir=tmp_path,
+        batch_size=4,
+        seed=13,
+        shuffle=True,
+        num_epochs=None,
+        augment=AugmentConfig(image_size=(64, 64), enable_augment=False),
+        num_threads=0,
+        prefetch_buffer_size=0,
+    )
+    fast_reshard_model = BiRefNetConfig(
+        backbone=BackboneName.SWIN_V1_T,
+        backbone_config=SwinConfig(
+            embed_dim=16,
+            depths=(1, 1, 1, 1),
+            num_heads=(2, 2, 4, 4),
+            window_size=4,
+            mlp_ratio=2.0,
+            drop_path_rate=0.0,
+        ),
+        mul_scl_ipt=MultiScaleInputMode.NONE,
+        cxt_num=0,
+        dec_att=DecoderAttentionType.NONE,
+    )
+    base_kwargs = {
+        "model": fast_reshard_model,
+        "loss": PixLossConfig(bce=5.0, iou=0.5, ssim=0.0, gdt_weight=0.5),
+        "optimizer": OptimizerConfig(
+            learning_rate=1e-3,
+            eps=1e-5,
+            schedule=LRScheduleType.MULTISTEP,
+            decay_milestones=(2,),
+            decay_rate=0.5,
+        ),
+        "ema": EMAConfig(enabled=True, decay=0.95),
+        "train_data": data_cfg,
+        "eval_interval_steps": 0,
+        "seed": 29,
+    }
+
+    # Reference: uninterrupted 4-step training on 2-device mesh.
+    ref_cfg = BiRefNetTrainConfig(
+        **base_kwargs,  # type: ignore[arg-type]
+        checkpoint=CheckpointConfig(
+            directory=tmp_path / "ref_ckpts",
+            save_interval_steps=10,
+            enable_async=False,
+            resume=False,
+            use_ocdbt=False,
+        ),
+        num_steps=4,
+    )
+    ref_res = train_birefnet(ref_cfg, train_source=source, sharding=mesh_2)
+
+    # Split run: steps 1..2 on 2-device mesh -> save -> restore & run steps 3..4 on 4-device mesh.
+    split_ckpt_dir = tmp_path / "reshard_ckpts"
+    part1_cfg = BiRefNetTrainConfig(
+        **base_kwargs,  # type: ignore[arg-type]
+        checkpoint=CheckpointConfig(
+            directory=split_ckpt_dir,
+            save_interval_steps=2,
+            enable_async=False,
+            resume=True,
+            use_ocdbt=False,
+        ),
+        num_steps=2,
+    )
+    part1_res = train_birefnet(part1_cfg, train_source=source, sharding=mesh_2)
+    assert part1_res.final_step == 2
+
+    part2_cfg = BiRefNetTrainConfig(
+        **base_kwargs,  # type: ignore[arg-type]
+        checkpoint=CheckpointConfig(
+            directory=split_ckpt_dir,
+            save_interval_steps=2,
+            enable_async=False,
+            resume=True,
+            use_ocdbt=False,
+        ),
+        num_steps=4,
+    )
+    part2_res = train_birefnet(part2_cfg, train_source=source, sharding=mesh_4)
+    assert part2_res.final_step == 4
+
+    ref_losses = [loss for _, loss in ref_res.loss_history]
+    split_losses = [
+        *(loss for _, loss in part1_res.loss_history),
+        *(loss for _, loss in part2_res.loss_history),
+    ]
+    np.testing.assert_allclose(split_losses, ref_losses, rtol=1e-4, atol=1e-4)
+
+    for ref_leaf, resharded_leaf in zip(
+        jax.tree.leaves(nnx.state(ref_res.train_state.model, (nnx.Param, nnx.BatchStat))),
+        jax.tree.leaves(nnx.state(part2_res.train_state.model, (nnx.Param, nnx.BatchStat))),
+        strict=True,
+    ):
+        assert resharded_leaf.sharding.is_equivalent_to(mesh_4.replicated, resharded_leaf.ndim)
+        np.testing.assert_allclose(
+            np.asarray(resharded_leaf), np.asarray(ref_leaf), rtol=1e-4, atol=1e-4
+        )
 
 
 def test_grad_accum_steps_updates_every_k_steps_and_reduces_loss() -> None:
@@ -585,7 +722,15 @@ def test_train_birefnet_emits_xprof_trace_artifacts(tmp_path: Path) -> None:
         seed=7,
     )
 
-    result = train_birefnet(cfg, train_source=source, trace_dir=trace_dir)
+    two_dev_mesh = create_data_parallel_sharding(
+        devices=jax.devices()[: min(2, len(jax.devices()))]
+    )
+    result = train_birefnet(
+        cfg,
+        train_source=source,
+        sharding=two_dev_mesh,
+        trace_dir=trace_dir,
+    )
     assert result.final_step == 2
     trace_files = [p for p in trace_dir.rglob("*") if p.is_file()]
     assert trace_files, f"Expected XProf trace files under {trace_dir}"
@@ -656,3 +801,72 @@ def test_yaml_train_config_and_finetune_loss_schedule(tmp_path: Path) -> None:
     )
     assert ft_matting.mae == pytest.approx(100.0)
     assert ft_matting.ssim == pytest.approx(10.0 * (0.9**2))
+
+
+def test_no_retracing_across_eval_intervals_and_finetune_loss_decay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import birefnet_jax.training._steps as steps_mod
+    from birefnet_jax.losses import compute_birefnet_loss
+
+    # 1. EMA warmup scales inversely with configured warmup_steps.
+    d10 = float(effective_ema_decay(EMAConfig(decay=0.999, warmup_steps=10), step=5))
+    d100 = float(effective_ema_decay(EMAConfig(decay=0.999, warmup_steps=100), step=5))
+    assert d10 == pytest.approx(6.0 / 15.0)
+    assert d100 == pytest.approx(6.0 / 105.0)
+    assert d100 < d10
+
+    # 2. Pure JIT loss with chex.assert_max_traces(n=1) across decaying fine-tuning PixLossConfig.
+    preds = (jnp.ones((2, 16, 16, 1), dtype=jnp.float32) * 0.5,)
+    targets = jnp.zeros((2, 16, 16, 1), dtype=jnp.float32)
+
+    @jax.jit
+    @chex.assert_max_traces(n=1)
+    def _traced_finetune_loss(cfg: PixLossConfig) -> jax.Array:
+        loss, _ = compute_birefnet_loss(preds, targets, config=cfg)
+        return loss
+
+    base_loss_cfg = PixLossConfig.general()
+    ft1 = resolve_finetune_loss_config(
+        base_loss_cfg, step=70, total_steps=100, finetune_last_epochs=3, steps_per_epoch=10
+    )
+    ft2 = resolve_finetune_loss_config(
+        base_loss_cfg, step=80, total_steps=100, finetune_last_epochs=3, steps_per_epoch=10
+    )
+    ft3 = resolve_finetune_loss_config(
+        base_loss_cfg, step=90, total_steps=100, finetune_last_epochs=3, steps_per_epoch=10
+    )
+    l1 = float(_traced_finetune_loss(ft1))
+    l2 = float(_traced_finetune_loss(ft2))
+    l3 = float(_traced_finetune_loss(ft3))
+    assert l1 > l2 > l3 > 0.0
+
+    # 3. Repeated evaluate_birefnet calls (including EMA clones) trace _eval_forward_graphdef once.
+    cfg = BiRefNetTrainConfig(
+        model=_tiny_model_config(),
+        loss=ft1,
+        optimizer=OptimizerConfig(learning_rate=1e-3, grad_clip_norm=None),
+        ema=EMAConfig(enabled=True, decay=0.95),
+        num_steps=3,
+        seed=51,
+    )
+    mesh_1 = create_data_parallel_sharding(devices=jax.devices()[:1])
+    state = create_train_state(cfg, sharding=mesh_1)
+    images, masks = _synthetic_batch(batch_size=2, size=64)
+    val_batches = [{"image": np.asarray(images), "mask": np.asarray(masks)}]
+
+    orig_eval_fwd = steps_mod._eval_forward_graphdef
+    trace_calls = 0
+
+    def _counted_eval_fwd(*args: object, **kwargs: object) -> jax.Array:
+        nonlocal trace_calls
+        trace_calls += 1
+        return orig_eval_fwd(*args, **kwargs)  # type: ignore[arg-type]
+
+    fresh_cached_eval = jax.jit(_counted_eval_fwd, static_argnums=(0,))
+    monkeypatch.setattr(steps_mod, "_eval_probs_from_graphdef", fresh_cached_eval)
+
+    _ = evaluate_birefnet(state.model, val_batches, use_ema_state=state.ema_state, sharding=mesh_1)
+    _ = evaluate_birefnet(state.model, val_batches, use_ema_state=state.ema_state, sharding=mesh_1)
+    _ = evaluate_birefnet(state.model, val_batches, use_ema_state=None, sharding=mesh_1)
+    assert trace_calls == 1

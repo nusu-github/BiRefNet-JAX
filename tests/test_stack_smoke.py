@@ -7,10 +7,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import orbax.checkpoint as ocp
 import pytest
 from flax import nnx
+from orbax.checkpoint.experimental import v1 as ocp_v1
 
+from birefnet_jax.training import GrainIteratorCheckpointable
 from birefnet_jax.types import Precision
 
 
@@ -50,10 +51,11 @@ def test_jax_execution_and_precision_types() -> None:
         Precision.FLOAT16: jnp.float16,
         Precision.BFLOAT16: jnp.bfloat16,
     }
-    key_x, key_w = jax.random.split(jax.random.key(0))
-    for precision, expected_dtype in expected_dtypes.items():
+    base_key = jax.random.key(0)
+    for idx, (precision, expected_dtype) in enumerate(expected_dtypes.items()):
         dtype = precision.to_dtype()
         assert dtype == expected_dtype
+        key_x, key_w = jax.random.split(jax.random.fold_in(base_key, idx))
         x = jax.random.normal(key_x, (2, 16, 16, 3), dtype=dtype)
         w = jax.random.normal(key_w, (3, 3, 3, 4), dtype=dtype)
         y = conv_nhwc(x, w)
@@ -109,29 +111,32 @@ def test_grain_and_orbax_composite_checkpoint_roundtrip(tmp_path: Path) -> None:
     saved_state = nnx.state(model)
     saved_arrays = [np.asarray(leaf) for leaf in jax.tree.leaves(saved_state)]
 
-    ckpt_dir = tmp_path / "ckpt"
-    with ocp.CheckpointManager(ckpt_dir) as mngr:
-        mngr.save(
-            step=3,
-            args=ocp.args.Composite(
-                model=ocp.args.StandardSave(saved_state),
-                data_iter=grain.checkpoint.CheckpointSave(ds_iter),
-            ),
-            force=True,
-        )
-        mngr.wait_until_finished()
+    ckpt_dir = tmp_path / "ckpt_step_3"
+    ocp_v1.save_checkpointables(
+        str(ckpt_dir),
+        {
+            "model": saved_state,
+            "data_iter": GrainIteratorCheckpointable(ds_iter),
+        },
+    )
 
     fresh_model = _TinySegmentationHead(channels=4, rngs=nnx.Rngs(99))
     fresh_iter = iter(make_dataset())
-
-    with ocp.CheckpointManager(ckpt_dir) as mngr:
-        restored = mngr.restore(
-            step=3,
-            args=ocp.args.Composite(
-                model=ocp.args.StandardRestore(nnx.state(fresh_model)),
-                data_iter=grain.checkpoint.CheckpointRestore(fresh_iter),
-            ),
-        )
+    abstract_model_state = jax.tree.map(
+        lambda leaf: (
+            jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
+            if isinstance(leaf, jax.Array)
+            else leaf
+        ),
+        nnx.state(fresh_model),
+    )
+    restored = ocp_v1.load_checkpointables(
+        str(ckpt_dir),
+        {
+            "model": abstract_model_state,
+            "data_iter": GrainIteratorCheckpointable(fresh_iter),
+        },
+    )
 
     nnx.update(fresh_model, restored["model"])
     restored_arrays = [np.asarray(leaf) for leaf in jax.tree.leaves(nnx.state(fresh_model))]

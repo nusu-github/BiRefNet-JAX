@@ -753,12 +753,23 @@ def export_pjrt_bundle(
 
     # Export through StableHLO for the active platform so XLA embeds all closed-over model weights
     # inline as HLO constants (const_args == 0) instead of hoisting them as runtime arguments.
-    exported = jax.export.export(
-        infer_fn,
-        platforms=(jax.export.default_export_platform(),),
-    )(input_spec)
-    lowered = jax.jit(exported.call).lower(input_spec)
-    compiled = lowered.compile()
+    # On JAX >= 0.12.2, also set jax_embedded_constants_max_bytes=-1 via official config context.
+    embed_ctx_fn = getattr(jax.config, "jax_embedded_constants_max_bytes", None)
+    if callable(embed_ctx_fn):
+        with embed_ctx_fn(-1):
+            exported = jax.export.export(
+                infer_fn,
+                platforms=(jax.export.default_export_platform(),),
+            )(input_spec)
+            lowered = jax.jit(exported.call).lower(input_spec)
+            compiled = lowered.compile()
+    else:
+        exported = jax.export.export(
+            infer_fn,
+            platforms=(jax.export.default_export_platform(),),
+        )(input_spec)
+        lowered = jax.jit(exported.call).lower(input_spec)
+        compiled = lowered.compile()
 
     jaxlib_ver = _jaxlib_version()
     compiled_params = getattr(compiled, "_params", None)

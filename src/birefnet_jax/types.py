@@ -11,6 +11,7 @@ from jaxtyping import Float
 
 type ImageNHWC = Float[Array, "batch height width channels"]
 type MaskNHWC = Float[Array, "batch height width 1"]
+type MultiScaleMaskNHWC = Float[Array, "batch _ _ 1"]
 type ImageHWC = Float[Array, "height width channels"]
 type PRNGKey = Array
 
@@ -37,6 +38,7 @@ __all__ = [
     "ImageHWC",
     "ImageNHWC",
     "MaskNHWC",
+    "MultiScaleMaskNHWC",
     "PRNGKey",
     "Precision",
 ]

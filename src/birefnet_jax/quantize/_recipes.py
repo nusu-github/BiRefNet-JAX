@@ -14,7 +14,7 @@ import numpy as np
 import qwix
 from flax import nnx
 from qwix._src import qconfig
-from qwix._src.core import conv_general, dot_general, einsum, numerics, qarray
+from qwix._src.core import conv_general, dot_general, einsum, numerics, qarray, stochastic_rounding
 from qwix._src.providers import boxed_param
 from qwix._src.utils import flax_util
 
@@ -936,9 +936,52 @@ def _with_qt_exclusions(
     return [*(qwix.QtRule(module_path=p) for p in exclude_modules), main_rule]
 
 
+def _maybe_attach_sr_noise(
+    how: qarray.HowToQuantize,
+    ndim: int,
+    *,
+    enabled: bool,
+) -> qarray.HowToQuantize:
+    """Attach unbiased uniform stochastic-rounding noise when QAT training SR is active."""
+    if not enabled:
+        return how
+    try:
+        cur_mod = flax_util.get_current_module()
+    except ValueError:
+        return how
+    if not getattr(cur_mod, "birefnet_sr_enabled", False):
+        return how
+    key = flax_util.make_rng("stochastic_rounding")
+    noise_fn = stochastic_rounding.get_noise_fn(
+        method="uniform",
+        key=key,
+        channelwise_noise_axes=tuple(range(ndim)),
+    )
+    return dataclasses.replace(how, noise_fn=noise_fn)
+
+
 def _ste_fake_quantize(x: jax.Array, how: qarray.HowToQuantize) -> jax.Array:
-    """Apply analytical quantize->dequantize with a Straight-Through Estimator gradient."""
-    q_deq = qarray.dequantize(qarray.quantize(x.astype(jnp.float32), how)).astype(x.dtype)
+    """Apply analytical quantize->dequantize with a Straight-Through Estimator gradient.
+
+    When ``how.noise_fn`` is set, integer formats apply uniform stochastic rounding inside
+    ``qarray.quantize``, while ``float8_e4m3fn`` applies unbiased ULP-scaled uniform dither
+    prior to E4M3FN rounding.
+    """
+    x_f32 = x.astype(jnp.float32)
+    if how.noise_fn is not None and how.qtype in {jnp.float8_e4m3fn, "float8_e4m3fn"}:
+        # Compute per-element scale first, then dither by ULP in E4M3FN (3 mantissa bits,
+        # subnormal step 2^-9) before round-to-nearest-even cast.
+        how_no_noise = dataclasses.replace(how, noise_fn=None)
+        base_q = qarray.quantize(x_f32, how_no_noise)
+        safe_scale = jnp.where(base_q.scale > 0.0, base_q.scale, 1.0)
+        scaled = x_f32 / safe_scale
+        _, exp = jnp.frexp(scaled)
+        e4m3_ulp = jnp.maximum(jnp.ldexp(1.0, exp - 4), jnp.asarray(2.0**-9, dtype=jnp.float32))
+        dithered = (scaled + how.noise_fn(scaled.shape) * e4m3_ulp) * safe_scale
+        q_deq = qarray.dequantize(qarray.quantize(dithered, how_no_noise)).astype(x.dtype)
+        return x + jax.lax.stop_gradient(q_deq - x)
+
+    q_deq = qarray.dequantize(qarray.quantize(x_f32, how)).astype(x.dtype)
     return x + jax.lax.stop_gradient(q_deq - x)
 
 
@@ -949,6 +992,15 @@ class _AnalyticalQtProvider(qwix.QtProvider):
     Linear and Conv ops so 3-channel RGB stems, subchannel 4-bit groups, and arbitrary window sizes
     lower cleanly on CPU, GPU (cuDNN/cuBLASLt), and TPU without integer kernel restrictions.
     """
+
+    def __init__(
+        self,
+        rules: Sequence[qwix.QtRule],
+        *,
+        stochastic_rounding: bool = False,
+    ) -> None:
+        super().__init__(rules)
+        self._stochastic_rounding = stochastic_rounding
 
     def dot_general(
         self,
@@ -976,25 +1028,33 @@ class _AnalyticalQtProvider(qwix.QtProvider):
         lhs_ca, rhs_ca = dimension_numbers[0]
         raw_tile = boxed_param._get_tile_size(rule.tile_size, rule.weight_qtype)
         eff_tile = _resolve_divisor_tile(rhs.shape[rhs_ca[-1]], raw_tile) if rhs_ca else None
-        rhs_how = dot_general.get_how_to_quantize(
-            dimension_numbers=dimension_numbers,
-            ndims=(len(lhs.shape), len(rhs.shape)),
-            for_lhs=False,
-            tile_size=eff_tile,
-            qtype=rule.weight_qtype,
-            calibration_method=rule.weight_calibration_method,
+        rhs_how = _maybe_attach_sr_noise(
+            dot_general.get_how_to_quantize(
+                dimension_numbers=dimension_numbers,
+                ndims=(len(lhs.shape), len(rhs.shape)),
+                for_lhs=False,
+                tile_size=eff_tile,
+                qtype=rule.weight_qtype,
+                calibration_method=rule.weight_calibration_method,
+            ),
+            rhs.ndim,
+            enabled=self._stochastic_rounding,
         )
         rhs_q = _ste_fake_quantize(rhs, rhs_how)
         lhs_q = lhs
         if rule.act_qtype is not None:
             lhs_tile = _resolve_divisor_tile(lhs.shape[lhs_ca[-1]], eff_tile) if lhs_ca else None
-            lhs_how = dot_general.get_how_to_quantize(
-                dimension_numbers=dimension_numbers,
-                ndims=(len(lhs.shape), len(rhs.shape)),
-                for_lhs=True,
-                tile_size=lhs_tile,
-                qtype=rule.act_qtype,
-                calibration_method=rule.act_calibration_method or "absmax",
+            lhs_how = _maybe_attach_sr_noise(
+                dot_general.get_how_to_quantize(
+                    dimension_numbers=dimension_numbers,
+                    ndims=(len(lhs.shape), len(rhs.shape)),
+                    for_lhs=True,
+                    tile_size=lhs_tile,
+                    qtype=rule.act_qtype,
+                    calibration_method=rule.act_calibration_method or "absmax",
+                ),
+                lhs.ndim,
+                enabled=self._stochastic_rounding,
             )
             lhs_q = _ste_fake_quantize(lhs, lhs_how)
         return jax.lax.dot_general(
@@ -1032,24 +1092,32 @@ class _AnalyticalQtProvider(qwix.QtProvider):
                 out_sharding=out_sharding,
             )
         lhs, rhs = operands
-        rhs_how = einsum.get_how_to_quantize(
-            einsum_str=einsum_str,
-            ndims=(len(lhs.shape), len(rhs.shape)),
-            for_lhs=False,
-            tile_size=None,
-            qtype=rule.weight_qtype,
-            calibration_method=rule.weight_calibration_method,
+        rhs_how = _maybe_attach_sr_noise(
+            einsum.get_how_to_quantize(
+                einsum_str=einsum_str,
+                ndims=(len(lhs.shape), len(rhs.shape)),
+                for_lhs=False,
+                tile_size=None,
+                qtype=rule.weight_qtype,
+                calibration_method=rule.weight_calibration_method,
+            ),
+            rhs.ndim,
+            enabled=self._stochastic_rounding,
         )
         rhs_q = _ste_fake_quantize(rhs, rhs_how)
         lhs_q = lhs
         if rule.act_qtype is not None:
-            lhs_how = einsum.get_how_to_quantize(
-                einsum_str=einsum_str,
-                ndims=(len(lhs.shape), len(rhs.shape)),
-                for_lhs=True,
-                tile_size=None,
-                qtype=rule.act_qtype,
-                calibration_method=rule.act_calibration_method or "absmax",
+            lhs_how = _maybe_attach_sr_noise(
+                einsum.get_how_to_quantize(
+                    einsum_str=einsum_str,
+                    ndims=(len(lhs.shape), len(rhs.shape)),
+                    for_lhs=True,
+                    tile_size=None,
+                    qtype=rule.act_qtype,
+                    calibration_method=rule.act_calibration_method or "absmax",
+                ),
+                lhs.ndim,
+                enabled=self._stochastic_rounding,
             )
             lhs_q = _ste_fake_quantize(lhs, lhs_how)
         return jnp.einsum(
@@ -1099,20 +1167,28 @@ class _AnalyticalQtProvider(qwix.QtProvider):
         raw_tile = boxed_param._get_tile_size(rule.tile_size, rule.weight_qtype)
         eff_tile = _resolve_divisor_tile(rhs.shape[in_axis], raw_tile)
         tiled_axes = {in_axis: eff_tile} if eff_tile is not None else {}
-        rhs_how = qarray.HowToQuantize(
-            qtype=rule.weight_qtype,
-            channelwise_axes=[out_axis],
-            tiled_axes=tiled_axes,
-            calibration_method=rule.weight_calibration_method,
+        rhs_how = _maybe_attach_sr_noise(
+            qarray.HowToQuantize(
+                qtype=rule.weight_qtype,
+                channelwise_axes=[out_axis],
+                tiled_axes=tiled_axes,
+                calibration_method=rule.weight_calibration_method,
+            ),
+            rhs.ndim,
+            enabled=self._stochastic_rounding,
         )
         rhs_q = _ste_fake_quantize(rhs, rhs_how)
         lhs_q = lhs
         if rule.act_qtype is not None:
-            lhs_how = conv_general.get_how_to_quantize(
-                dimension_numbers=dnums,
-                for_lhs=True,
-                qtype=rule.act_qtype,
-                calibration_method=rule.act_calibration_method or "absmax",
+            lhs_how = _maybe_attach_sr_noise(
+                conv_general.get_how_to_quantize(
+                    dimension_numbers=dnums,
+                    for_lhs=True,
+                    qtype=rule.act_qtype,
+                    calibration_method=rule.act_calibration_method or "absmax",
+                ),
+                lhs.ndim,
+                enabled=self._stochastic_rounding,
             )
             lhs_q = _ste_fake_quantize(lhs, lhs_how)
         return jax.lax.conv_general_dilated(
@@ -1173,7 +1249,8 @@ def _build_ptq_provider(
                     act_calibration_method=act_scale,
                 ),
                 recipe.exclude_modules,
-            )
+            ),
+            stochastic_rounding=False,
         )
 
     rules = _with_quant_exclusions(
@@ -1196,7 +1273,11 @@ def _build_ptq_provider(
     )
 
 
-def _build_qat_provider(recipe: QuantRecipe) -> qwix.QuantizationProvider:
+def _build_qat_provider(
+    recipe: QuantRecipe,
+    *,
+    stochastic_rounding: bool = False,
+) -> qwix.QuantizationProvider:
     weight_qtype, act_qtype = _scheme_qtypes(recipe.scheme)
     act_static = False if act_qtype is not None else None
     return _AnalyticalQtProvider(
@@ -1211,7 +1292,8 @@ def _build_qat_provider(recipe: QuantRecipe) -> qwix.QuantizationProvider:
                 act_calibration_method=recipe.effective_act_scale_method,
             ),
             recipe.exclude_modules,
-        )
+        ),
+        stochastic_rounding=stochastic_rounding,
     )
 
 
@@ -1376,22 +1458,30 @@ def qat_model[M: nnx.Module](
     model: M,
     recipe: QuantRecipe = _DEFAULT_QAT_RECIPE,
     sample_input: jax.Array | None = None,
+    *,
+    stochastic_rounding: bool = False,
+    seed: int = 0,
 ) -> M:
     """Wrap an NNX model for Quantization-Aware Training (QAT) with straight-through gradients.
 
     The input ``model`` is cloned prior to wrapping so its parameters and ``BatchNorm`` layers
-    remain unmodified.
+    remain unmodified. When ``stochastic_rounding=True``, enables training-only unbiased uniform
+    stochastic rounding across integer and FP8 fake-quantized ops (toggleable back to
+    deterministic RTN for evaluation via ``q_mod.set_attributes(birefnet_sr_enabled=False)``).
 
     Args:
         model: Source Flax NNX module.
         recipe: Frozen :class:`QuantRecipe` selecting the target quantization scheme and exclusions.
         sample_input: Optional shape-trigger input array (defaults to a ``64x64`` zero tensor).
+        stochastic_rounding: Whether to apply unbiased uniform stochastic rounding during QAT
+            forward passes instead of deterministic round-to-nearest. Defaults to ``False``.
+        seed: Deterministic PRNG seed for the ``stochastic_rounding`` NNX RNG stream.
 
     Returns:
         A new QAT-enabled NNX module suitable for gradient-based fine-tuning.
     """
     device, compute_dtype = _detect_device_and_dtype(sample_input, model)
-    provider = _build_qat_provider(recipe)
+    provider = _build_qat_provider(recipe, stochastic_rounding=stochastic_rounding)
     cloned = nnx.clone(model)
     trace_input = (
         jnp.zeros_like(sample_input)
@@ -1401,7 +1491,13 @@ def qat_model[M: nnx.Module](
             device,
         )
     )
-    return cast("M", qwix.quantize_model(cloned, provider, trace_input))
+    q_mod = cast("M", qwix.quantize_model(cloned, provider, trace_input))
+    if stochastic_rounding:
+        sr_rngs = nnx.Rngs(stochastic_rounding=seed)
+        for _, submod in nnx.iter_modules(q_mod):
+            cast("Any", submod).qwix_rngs = nnx.data(sr_rngs)
+            cast("Any", submod).birefnet_sr_enabled = True
+    return q_mod
 
 
 def evaluate_quantization_quality(

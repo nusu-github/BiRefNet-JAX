@@ -5,8 +5,9 @@ from collections.abc import Sequence
 import jax
 import jax.numpy as jnp
 
-from birefnet_jax.losses._bce_iou import _bilinear_resize_nhwc, bce_with_logits_loss
-from birefnet_jax.types import ImageNHWC, MaskNHWC
+from birefnet_jax.losses._bce_iou import bce_with_logits_loss
+from birefnet_jax.models._interpolate import bilinear_resize
+from birefnet_jax.types import ImageNHWC, MaskNHWC, MultiScaleMaskNHWC
 
 
 def laplacian_edge_map(
@@ -75,8 +76,8 @@ def laplacian_edge_map(
 
 
 def gdt_loss(
-    gdt_preds: Sequence[MaskNHWC],
-    gdt_labels: Sequence[MaskNHWC],
+    gdt_preds: Sequence[MultiScaleMaskNHWC],
+    gdt_labels: Sequence[MultiScaleMaskNHWC],
     *,
     labels_are_logits: bool = True,
 ) -> jax.Array:
@@ -107,8 +108,10 @@ def gdt_loss(
     total = jnp.array(0.0, dtype=jnp.float32)
     for pred, label in zip(gdt_preds, gdt_labels, strict=True):
         target_hw = (label.shape[1], label.shape[2])
-        pred_resized = _bilinear_resize_nhwc(
-            pred.astype(jnp.float32), target_hw, align_corners=True
+        pred_resized = bilinear_resize(
+            pred.astype(jnp.float32),
+            target_hw,
+            align_corners=True,
         )
         label_f32 = label.astype(jnp.float32)
         target_prob = (

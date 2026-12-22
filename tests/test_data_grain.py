@@ -5,9 +5,9 @@ from pathlib import Path
 
 import grain
 import numpy as np
-import orbax.checkpoint as ocp
 import pytest
 from etils import epath
+from orbax.checkpoint.experimental import v1 as ocp_v1
 from PIL import Image
 
 from birefnet_jax.data import (
@@ -21,6 +21,7 @@ from birefnet_jax.data import (
     build_segmentation_dataset,
 )
 from birefnet_jax.data._source import _normalize_path
+from birefnet_jax.training import GrainIteratorCheckpointable
 
 
 def _write_synthetic_dataset(
@@ -280,21 +281,17 @@ def test_grain_pipeline_exact_orbax_checkpoint_resume(tmp_path: Path) -> None:
     for _ in range(5):
         _ = next(ref_iter)
 
-    ckpt_dir = tmp_path / "orbax_ckpt"
-    with ocp.CheckpointManager(ckpt_dir) as mngr:
-        mngr.save(
-            step=5,
-            args=ocp.args.Composite(data_iter=grain.checkpoint.CheckpointSave(ref_iter)),
-            force=True,
-        )
-        mngr.wait_until_finished()
+    ckpt_dir = tmp_path / "orbax_ckpt_step_5"
+    ocp_v1.save_checkpointables(
+        str(ckpt_dir),
+        {"data_iter": GrainIteratorCheckpointable(ref_iter)},
+    )
 
     resumed_iter = iter(build_segmentation_dataset(cfg))
-    with ocp.CheckpointManager(ckpt_dir) as mngr:
-        mngr.restore(
-            step=5,
-            args=ocp.args.Composite(data_iter=grain.checkpoint.CheckpointRestore(resumed_iter)),
-        )
+    ocp_v1.load_checkpointables(
+        str(ckpt_dir),
+        {"data_iter": GrainIteratorCheckpointable(resumed_iter)},
+    )
 
     # Next 6 batches (spanning another epoch boundary) must match bit-for-bit.
     for _ in range(6):

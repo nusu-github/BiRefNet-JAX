@@ -39,6 +39,8 @@ jobs:
       - name: Pytest (CPU)
         env:
           JAX_PLATFORMS: cpu
+          JAX_NUM_CPU_DEVICES: "8"
+          JAX_COMPILATION_CACHE_DIR: ${{ runner.temp }}/jax_xla_cache
         run: uv run pytest -m "not parity and not gpu" -q
 
   rust-workspace:

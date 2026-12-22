@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import jax
@@ -66,10 +67,7 @@ class TrainStepMetrics(NamedTuple):
     ema_decay: jax.Array
 
 
-@nnx.jit(
-    donate_argnames=("model", "optimizer", "ema_state"),
-    static_argnames=("loss_config",),
-)
+@nnx.jit(donate_argnames=("model", "optimizer", "ema_state"))
 def birefnet_train_step(
     model: BiRefNet,
     optimizer: nnx.Optimizer[BiRefNet],
@@ -84,8 +82,9 @@ def birefnet_train_step(
     """Execute one donated, JIT-compiled BiRefNet training step.
 
     Buffer-donates ``model``, ``optimizer``, and ``ema_state`` so XLA aliases their
-    updated outputs in-place without duplicating parameter memory. Supports both
-    unsharded/Auto meshes and ``AxisType.Explicit`` data-parallel meshes.
+    updated outputs in-place without duplicating parameter memory. ``loss_config`` is
+    passed as a JAX PyTree whose static metadata encodes only which terms are active,
+    avoiding XLA recompilation when scalar loss weights decay across fine-tuning epochs.
 
     Args:
         model: Live :class:`BiRefNet` module updated in-place.
@@ -93,7 +92,7 @@ def birefnet_train_step(
         ema_state: Optional shadow EMA ``nnx.State`` (donated; use the returned state).
         images: Input RGB batch in NHWC ``(B, H, W, 3)``.
         masks: Target mask batch in NHWC ``(B, H, W, 1)`` with values in ``[0, 1]``.
-        loss_config: Static frozen :class:`PixLossConfig` loss weights.
+        loss_config: PyTree :class:`PixLossConfig` loss weights.
         ema_decay: Scalar EMA decay rate for this step.
         cls_targets: Optional integer class labels ``(B,)`` for auxiliary classification.
 
@@ -103,6 +102,10 @@ def birefnet_train_step(
     explicit_mesh = _explicit_mesh_for(images)
     model_graphdef, model_state = nnx.split(model)
     opt_graphdef, opt_state = nnx.split(optimizer)
+    loss_cfg_f32: PixLossConfig = jax.tree.map(
+        lambda w: jnp.asarray(w, dtype=jnp.float32),
+        loss_config,
+    )
 
     def _run_step(
         args: tuple[
@@ -111,6 +114,7 @@ def birefnet_train_step(
             nnx.State | None,
             jax.Array,
             jax.Array,
+            PixLossConfig,
             float | jax.Array,
             jax.Array | None,
         ],
@@ -126,6 +130,7 @@ def birefnet_train_step(
             cur_ema_state,
             batch_images,
             batch_masks,
+            cur_loss_cfg,
             decay,
             targets,
         ) = args
@@ -142,7 +147,7 @@ def birefnet_train_step(
                 gdt_labels=out.gdt_labels,
                 cls_logits=cls_logits,
                 cls_targets=targets,
-                config=loss_config,
+                config=cur_loss_cfg,
             )
 
         (total_loss, breakdown), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
@@ -164,7 +169,16 @@ def birefnet_train_step(
         )
         return nnx.state(mod), nnx.state(opt), next_ema, raw_metrics
 
-    packed_args = (model_state, opt_state, ema_state, images, masks, ema_decay, cls_targets)
+    packed_args = (
+        model_state,
+        opt_state,
+        ema_state,
+        images,
+        masks,
+        loss_cfg_f32,
+        ema_decay,
+        cls_targets,
+    )
     if explicit_mesh is not None:
         replicated = NamedSharding(explicit_mesh, PartitionSpec())
         out_sharding = (
@@ -188,12 +202,14 @@ def birefnet_train_step(
     return metrics, next_ema
 
 
-@nnx.jit
-def evaluate_birefnet_step(model: BiRefNet, images: jax.Array) -> jax.Array:
-    """Run deterministic eval forward pass and return foreground probabilities ``(B, H, W, 1)``."""
+def _eval_forward_graphdef(
+    model_graphdef: nnx.GraphDef[BiRefNet],
+    model_state: nnx.State,
+    images: jax.Array,
+) -> jax.Array:
+    """Single canonical deterministic eval forward pass supporting Explicit and Auto meshes."""
     explicit_mesh = _explicit_mesh_for(images)
     if explicit_mesh is not None:
-        model_graphdef, model_state = nnx.split(model)
         out_sharding = jax.typeof(images).sharding
 
         def _forward(args: tuple[nnx.State, jax.Array]) -> jax.Array:
@@ -205,8 +221,26 @@ def evaluate_birefnet_step(model: BiRefNet, images: jax.Array) -> jax.Array:
         with jax.sharding.use_abstract_mesh(explicit_mesh):
             return _run_auto_axes(_forward, (model_state, images), out_sharding=out_sharding)
 
-    out = model(images, train=False)
+    mod = nnx.merge(model_graphdef, model_state)
+    out = mod(images, train=False)
     return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _eval_probs_from_graphdef(
+    model_graphdef: nnx.GraphDef[BiRefNet],
+    model_state: nnx.State,
+    images: jax.Array,
+) -> jax.Array:
+    """Module-level JIT-cached eval step shared across validation intervals."""
+    return _eval_forward_graphdef(model_graphdef, model_state, images)
+
+
+@nnx.jit
+def evaluate_birefnet_step(model: BiRefNet, images: jax.Array) -> jax.Array:
+    """Run deterministic eval forward pass and return foreground probabilities ``(B, H, W, 1)``."""
+    model_graphdef, model_state = nnx.split(model)
+    return _eval_forward_graphdef(model_graphdef, model_state, images)
 
 
 def evaluate_birefnet(
@@ -236,25 +270,6 @@ def evaluate_birefnet(
     eval_mod = ema_model(model, use_ema_state) if use_ema_state is not None else model
     eval_graphdef, eval_state = nnx.split(eval_mod)
 
-    @jax.jit
-    def _eval_probs_step(st: nnx.State, batch_images: jax.Array) -> jax.Array:
-        explicit_mesh = _explicit_mesh_for(batch_images)
-        if explicit_mesh is not None:
-            out_sharding = jax.typeof(batch_images).sharding
-
-            def _forward(args: tuple[nnx.State, jax.Array]) -> jax.Array:
-                cur_state, imgs = args
-                mod = nnx.merge(eval_graphdef, cur_state)
-                out = mod(imgs, train=False)
-                return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
-
-            with jax.sharding.use_abstract_mesh(explicit_mesh):
-                return _run_auto_axes(_forward, (st, batch_images), out_sharding=out_sharding)
-
-        mod = nnx.merge(eval_graphdef, st)
-        out = mod(batch_images, train=False)
-        return jax.nn.sigmoid(out.preds[-1].astype(jnp.float32))
-
     per_sample: list[SegmentationMetrics] = []
 
     for batch_idx, raw_batch in enumerate(eval_batches):
@@ -265,7 +280,7 @@ def evaluate_birefnet(
             images = batch["image"]
         else:
             images = jnp.asarray(raw_batch["image"])
-        probs = np.asarray(_eval_probs_step(eval_state, images))
+        probs = np.asarray(_eval_probs_from_graphdef(eval_graphdef, eval_state, images))
         gt_masks = np.asarray(raw_batch["mask"])
 
         per_sample.extend(evaluate_mask_pair(probs[i], gt_masks[i]) for i in range(probs.shape[0]))

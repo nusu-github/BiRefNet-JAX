@@ -198,6 +198,9 @@ class BiRefNetTrainConfig:
         if self.eval_interval_steps < 0:
             msg = f"eval_interval_steps must be non-negative, got {self.eval_interval_steps}."
             raise ValueError(msg)
+        if self.log_interval_steps < 0:
+            msg = f"log_interval_steps must be non-negative, got {self.log_interval_steps}."
+            raise ValueError(msg)
         if self.steps_per_epoch <= 0:
             msg = f"steps_per_epoch must be positive, got {self.steps_per_epoch}."
             raise ValueError(msg)

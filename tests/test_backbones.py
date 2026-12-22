@@ -164,3 +164,56 @@ def test_backbone_config_validation() -> None:
         SwinConfig(depths=(2, 2), num_heads=(2, 4, 8))
     with pytest.raises(ValueError, match="divisible"):
         PVTv2Config(embed_dims=(32, 64, 160, 256), num_heads=(3, 2, 5, 8))
+
+
+@pytest.mark.parametrize(
+    ("h", "w", "window_size", "shift_size"),
+    [
+        (8, 8, 4, 0),
+        (8, 8, 4, 2),
+        (5, 6, 4, 0),
+        (5, 6, 4, 2),
+    ],
+)
+def test_swin_custom_vjp_window_gathers_finite_difference_x64(
+    h: int,
+    w: int,
+    window_size: int,
+    shift_size: int,
+    strict_promotion_guards: None,
+) -> None:
+    del strict_promotion_guards
+    from jax import test_util as jtu
+
+    from birefnet_jax.backbones._swin import (
+        _gather_from_windows,
+        _gather_to_windows,
+        _window_gather_indices_np,
+    )
+
+    fwd_np, valid_np, rev_np = _window_gather_indices_np(h, w, window_size, shift_size)
+    fwd_idx = jnp.asarray(fwd_np)
+    fwd_valid = jnp.asarray(valid_np) if valid_np is not None else None
+    rev_idx = jnp.asarray(rev_np)
+
+    with jax.enable_x64(True):
+        k1, k2 = jax.random.split(jax.random.key(37))
+        x64 = jax.random.normal(k1, (2, h * w, 3), dtype=jnp.float64)
+        win64 = jax.random.normal(k2, (2, fwd_np.shape[0], 3), dtype=jnp.float64)
+
+        jtu.check_grads(
+            lambda t: _gather_to_windows(jnp.asarray(t), fwd_idx, fwd_valid, rev_idx),
+            (x64,),
+            order=1,
+            modes=["rev"],
+            atol=1e-6,
+            rtol=1e-6,
+        )
+        jtu.check_grads(
+            lambda w_t: _gather_from_windows(jnp.asarray(w_t), fwd_idx, fwd_valid, rev_idx),
+            (win64,),
+            order=1,
+            modes=["rev"],
+            atol=1e-6,
+            rtol=1e-6,
+        )

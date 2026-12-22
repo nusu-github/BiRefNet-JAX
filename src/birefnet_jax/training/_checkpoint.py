@@ -240,13 +240,18 @@ class TrainingCheckpointer:
             msg = f"Checkpoint step {target_step} not found in '{self.directory}'."
             raise FileNotFoundError(msg)
 
+        def _to_abstract_leaf(leaf: Any) -> Any:
+            if isinstance(leaf, jax.Array):
+                return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
+            return leaf
+
         abstract_checkpointables: dict[str, Any] = {
-            "model": nnx.state(train_state.model),
-            "optimizer": nnx.state(train_state.optimizer),
+            "model": jax.tree.map(_to_abstract_leaf, nnx.state(train_state.model)),
+            "optimizer": jax.tree.map(_to_abstract_leaf, nnx.state(train_state.optimizer)),
             "meta": None,
         }
         if train_state.ema_state is not None:
-            abstract_checkpointables["ema"] = train_state.ema_state
+            abstract_checkpointables["ema"] = jax.tree.map(_to_abstract_leaf, train_state.ema_state)
         if data_iter is not None:
             abstract_checkpointables["data_iter"] = GrainIteratorCheckpointable(data_iter)
 

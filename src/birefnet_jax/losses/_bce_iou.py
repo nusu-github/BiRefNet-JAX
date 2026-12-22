@@ -6,81 +6,18 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from birefnet_jax.types import MaskNHWC
+from birefnet_jax.types import ImageNHWC
 
 type ReductionMode = Literal["mean", "sum"]
 
 
-def _bilinear_resize_nhwc(
-    x: jax.Array,
-    target_hw: tuple[int, int],
-    *,
-    align_corners: bool = True,
-) -> jax.Array:
-    """Resize an NHWC tensor ``[B, H, W, C]`` to ``target_hw = (H_out, W_out)``.
-
-    When ``align_corners=True``, matches ``torch.nn.functional.interpolate(..., mode='bilinear',
-    align_corners=True)`` using exact separable gather and linear interpolation along height then
-    width. When ``align_corners=False``, delegates to ``jax.image.resize``.
-
-    Args:
-        x: 4D NHWC tensor of shape ``(B, H_in, W_in, C)``.
-        target_hw: Target spatial size ``(H_out, W_out)`` with positive integers.
-        align_corners: Whether corner pixel centers are aligned between input and output grids.
-
-    Returns:
-        Resized tensor of shape ``(B, H_out, W_out, C)`` with the same dtype as ``x``.
-    """
-    if x.ndim != 4:
-        msg = f"Expected 4D NHWC tensor, got shape {x.shape}."
-        raise ValueError(msg)
-
-    in_h, in_w = x.shape[1], x.shape[2]
-    out_h, out_w = target_hw
-    if out_h <= 0 or out_w <= 0:
-        msg = f"Target spatial size must be positive, got {target_hw}."
-        raise ValueError(msg)
-    if (in_h, in_w) == (out_h, out_w):
-        return x
-
-    if not align_corners:
-        return jax.image.resize(
-            x,
-            shape=(x.shape[0], out_h, out_w, x.shape[3]),
-            method="bilinear",
-            antialias=False,
-        )
-
-    orig_dtype = x.dtype
-    x_f32 = x.astype(jnp.float32)
-
-    if out_h == 1 or in_h == 1:
-        y_coords = jnp.zeros((out_h,), dtype=jnp.float32)
-    else:
-        y_coords = jnp.linspace(0.0, float(in_h - 1), out_h, dtype=jnp.float32)
-    y0 = jnp.floor(y_coords).astype(jnp.int32)
-    y1 = jnp.minimum(y0 + 1, in_h - 1)
-    wy = (y_coords - y0.astype(jnp.float32))[None, :, None, None]
-    interp_h = (1.0 - wy) * x_f32[:, y0, :, :] + wy * x_f32[:, y1, :, :]
-
-    if out_w == 1 or in_w == 1:
-        x_coords = jnp.zeros((out_w,), dtype=jnp.float32)
-    else:
-        x_coords = jnp.linspace(0.0, float(in_w - 1), out_w, dtype=jnp.float32)
-    x0 = jnp.floor(x_coords).astype(jnp.int32)
-    x1 = jnp.minimum(x0 + 1, in_w - 1)
-    wx = (x_coords - x0.astype(jnp.float32))[None, None, :, None]
-    out = (1.0 - wx) * interp_h[:, :, x0, :] + wx * interp_h[:, :, x1, :]
-    return out.astype(orig_dtype)
-
-
-def bce_with_logits_loss(logits: MaskNHWC, targets: MaskNHWC) -> jax.Array:
+def bce_with_logits_loss(logits: ImageNHWC, targets: ImageNHWC) -> jax.Array:
     """Numerically stable binary cross-entropy loss on raw logits.
 
     Computes ``mean(max(z, 0) - z * y + log(1 + exp(-|z|)))`` in float32.
 
     Args:
-        logits: Unnormalized logit predictions of shape ``(B, H, W, 1)``.
+        logits: Unnormalized logit predictions of shape ``(B, H, W, C)``.
         targets: Target masks in ``[0, 1]`` of the same shape as ``logits``.
 
     Returns:
@@ -92,8 +29,8 @@ def bce_with_logits_loss(logits: MaskNHWC, targets: MaskNHWC) -> jax.Array:
 
 
 def iou_loss(
-    preds: MaskNHWC,
-    targets: MaskNHWC,
+    preds: ImageNHWC,
+    targets: ImageNHWC,
     *,
     eps: float = 1e-7,
     reduction: ReductionMode = "mean",
@@ -126,7 +63,7 @@ def iou_loss(
     raise ValueError(msg)
 
 
-def mae_loss(preds: MaskNHWC, targets: MaskNHWC) -> jax.Array:
+def mae_loss(preds: ImageNHWC, targets: ImageNHWC) -> jax.Array:
     """Mean absolute error (L1) loss on probability maps.
 
     Args:
@@ -139,7 +76,7 @@ def mae_loss(preds: MaskNHWC, targets: MaskNHWC) -> jax.Array:
     return jnp.mean(jnp.abs(preds.astype(jnp.float32) - targets.astype(jnp.float32)))
 
 
-def mse_loss(preds: MaskNHWC, targets: MaskNHWC) -> jax.Array:
+def mse_loss(preds: ImageNHWC, targets: ImageNHWC) -> jax.Array:
     """Mean squared error (L2) loss on probability maps.
 
     Args:
@@ -153,7 +90,7 @@ def mse_loss(preds: MaskNHWC, targets: MaskNHWC) -> jax.Array:
     return jnp.mean(diff * diff)
 
 
-def thr_reg_loss(preds: MaskNHWC) -> jax.Array:
+def thr_reg_loss(preds: ImageNHWC) -> jax.Array:
     """Binarization threshold regularization loss encouraging crisp ``{0, 1}`` probabilities.
 
     Computes ``mean(1 - (p^2 + (p - 1)^2)) = mean(2 * p * (1 - p))``.
@@ -169,8 +106,8 @@ def thr_reg_loss(preds: MaskNHWC) -> jax.Array:
 
 
 def contour_loss(
-    preds: MaskNHWC,
-    targets: MaskNHWC,
+    preds: ImageNHWC,
+    targets: ImageNHWC,
     *,
     weight: float = 10.0,
     eps: float = 1e-8,
@@ -201,8 +138,8 @@ def contour_loss(
 
 
 def structure_loss(
-    logits: MaskNHWC,
-    targets: MaskNHWC,
+    logits: ImageNHWC,
+    targets: ImageNHWC,
     *,
     pool_size: int = 31,
 ) -> jax.Array:

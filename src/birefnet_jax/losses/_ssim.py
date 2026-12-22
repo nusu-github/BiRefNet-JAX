@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 
-from birefnet_jax.types import MaskNHWC
+from birefnet_jax.types import ImageNHWC
 
 _C1: float = 0.01**2
 _C2: float = 0.03**2
@@ -44,8 +44,8 @@ def _depthwise_gaussian_filter_nhwc(
 
 
 def ssim_loss(
-    preds: MaskNHWC,
-    targets: MaskNHWC,
+    preds: ImageNHWC,
+    targets: ImageNHWC,
     *,
     window_size: int = 11,
     sigma: float = 1.5,

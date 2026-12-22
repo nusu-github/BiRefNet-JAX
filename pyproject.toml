@@ -10,14 +10,14 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
-    "jax>=0.12.0",
-    "flax>=0.12.0",
-    "optax>=0.2.8",
-    "orbax-checkpoint>=0.12.0",
-    "grain>=0.2.15",
-    "qwix>=0.1.8",
-    "chex>=0.1.90",
-    "jaxtyping>=0.3.0",
+    # Upper-bounded <0.12.2 until flax>0.12.12 updates jax._src.tree_util._registry.
+    "jax>=0.12.1,<0.12.2",
+    "flax>=0.12.12",
+    "optax>=0.2.9",
+    "orbax-checkpoint>=0.12.13",
+    "grain>=0.2.19",
+    "qwix>=0.1.10",
+    "jaxtyping>=0.3.11",
     "numpy>=2.0.0",
     "scipy>=1.14.0",
     "pillow>=11.0.0",
@@ -29,10 +29,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cuda13 = ["jax[cuda13]>=0.12.0"]
-cuda12 = ["jax[cuda12]>=0.12.0"]
-tpu = ["jax[tpu]>=0.12.0"]
-cpu = ["jax[cpu]>=0.12.0"]
+cuda13 = ["jax[cuda13]>=0.12.1,<0.12.2"]
+# Legacy pre-Ampere GPUs only; prefer cuda13 on Ampere and newer architectures.
+cuda12 = ["jax[cuda12]>=0.12.1,<0.12.2"]
+tpu = ["jax[tpu]>=0.12.1,<0.12.2"]
+cpu = ["jax[cpu]>=0.12.1,<0.12.2"]
 litert = ["litert-converter>=0.6.0"]
 iree = ["iree-base-compiler==3.13.0"]
 
@@ -41,8 +42,10 @@ birefnet-jax = "birefnet_jax.cli:main"
 
 [dependency-groups]
 dev = [
+    "beartype>=0.23.0",
+    "chex>=0.1.90",
     "pytest>=8.0.0",
-    "ruff>=0.8.0",
+    "ruff>=0.17.0",
     "pyrefly>=1.5.0",
 ]
 reference = [
@@ -99,6 +102,12 @@ docstring-code-format = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = [
+    "--jaxtyping-packages=birefnet_jax,beartype.beartype",
+]
+filterwarnings = [
+    "ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning",
+]
 markers = [
     "parity: upstream PyTorch numerical parity tests",
     "gpu: tests requiring an active GPU accelerator",
